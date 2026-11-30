@@ -560,6 +560,14 @@ export default function ContestDetail({ mode }: ContestDetailProps) {
             )}
           </Panel>
 
+          {!isDefender && !joined && live && isConnected && correctChain && (
+            <AttackAgent
+              contest={contest}
+              joined={false}
+              onAfterSend={() => void query.refetch()}
+            />
+          )}
+
           {!isDefender && joined && (
             <div className="attack-modes">
               <div className="attack-modes__tabs" role="tablist" aria-label={t("Attack mode", "进攻模式")}>

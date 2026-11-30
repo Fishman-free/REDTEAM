@@ -55,6 +55,7 @@ from .faucet_relay import FaucetClaimStore, FaucetRelayError, recover_claim_sign
 from .faucet_signer import FaucetSigner, FaucetSignerError
 from .indexer import ChainEventSource, EventIndexer, IndexerError, normalize_contest_id
 from .indexer_runner import IndexerRunner
+from .mining_keeper import MiningKeeper
 from .payments import build_mandate
 from .rsi_pipeline import OfflineWallet, RepairVerifier, RsiPipelineError, RsiService
 from .rsi_export import RsiExporter
@@ -1631,6 +1632,7 @@ def create_app(
     lifespan: Callable[[FastAPI], Any] | None = None,
     byoa: ByoaService | None = None,
     rsi: RsiService | None = None,
+    keeper: Any | None = None,
 ) -> FastAPI:
     if not isinstance(token, str) or not 24 <= len(token) <= 256:
         raise ValueError("API token must contain 24-256 characters")
@@ -1792,6 +1794,23 @@ def create_app(
     )
     def retire_mining(contest_id: str) -> dict[str, Any]:
         return service.retire_mining_contest(contest_id)
+
+    @app.get("/mining/resident", dependencies=[Depends(require_auth)])
+    def mining_resident() -> dict[str, Any]:
+        """The standing platform target miners attack (design §3.6)."""
+
+        if keeper is None:
+            return {"enabled": False, "state": "disabled", "contest_id": None}
+        return keeper.status()
+
+    @app.post("/mining/resident/version", dependencies=[Depends(require_auth)])
+    def mining_resident_version(payload: MiningContestRequest) -> dict[str, Any]:
+        if keeper is None:
+            raise ApiError(503, "the resident mining keeper is not running")
+        try:
+            return keeper.set_version(payload.version)
+        except ValueError as exc:
+            raise ApiError(409, str(exc)) from None
 
     @app.post("/contests/{contest_id}/expire", dependencies=[Depends(require_auth)])
     def expire_contest(contest_id: str) -> dict[str, Any]:
@@ -2144,6 +2163,12 @@ def build_app(
         key = audited.load(
             settings.platform_model_entry, context={"purpose": "platform_model"}
         )
+        base_url = os.environ.get("PLATFORM_MODEL_BASE_URL", "").strip()
+        model = os.environ.get("PLATFORM_MODEL_NAME", "").strip()
+        if base_url and model:
+            # The resident mining target may run on a real vendor model
+            # instead of the allowlisted demo mock.
+            return ByokClient(provider, key, base_url=base_url, model=model)
         return ByokClient(provider, key)
 
     source = ChainEventSource.from_chain_client(chain, include_market=True)
@@ -2258,9 +2283,13 @@ def build_app(
     async def lifespan(_app: FastAPI):
         if runner is not None:
             runner.start()
+        if "keeper" in holder:
+            holder["keeper"].start()
         try:
             yield
         finally:
+            if "keeper" in holder:
+                holder["keeper"].stop()
             if runner is not None:
                 runner.stop()
             indexer.close()
@@ -2324,6 +2353,27 @@ def build_app(
             ),
         ),
     )
+    keeper = None
+    resident_version = os.environ.get("PLATFORM_RESIDENT_MINING_VERSION", "payassist-rsi-v1").strip()
+    if (
+        settings.platform_model_provider
+        and resident_version
+        and os.environ.get("PLATFORM_RESIDENT_MINING", "true").strip().lower()
+        not in {"0", "false", "no", "off"}
+    ):
+        keeper = MiningKeeper(
+            service=service,
+            indexer=indexer,
+            gateway=gateway,
+            rsi=rsi_service,
+            state_path=settings.data_dir / "mining-resident.json",
+            root_version=resident_version,
+            version_loader=load_version,
+            request_factory=lambda name: MiningContestRequest(version=name),
+            interval=float(os.environ.get("PLATFORM_RESIDENT_MINING_INTERVAL", "20") or 20),
+        )
+        holder["keeper"] = keeper
+    public_meta["features"]["residentMining"] = keeper is not None
     return create_app(
         service,
         settings.api_token,
@@ -2332,6 +2382,7 @@ def build_app(
         lifespan=lifespan,
         byoa=byoa_service,
         rsi=rsi_service,
+        keeper=keeper,
     )
 
 

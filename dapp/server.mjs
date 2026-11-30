@@ -49,6 +49,9 @@ const ADMIN_ROUTES = [
   // Retiring a mining contest returns W's balance to the treasury and burns
   // the defenseHash, so it is an operator action like creating one.
   { method: "POST", pattern: /^\/api\/mining\/contests\/[^/]+\/retire\/?$/ },
+  // Pointing the resident mining target at another version changes what
+  // every miner attacks next, so it is an operator action as well.
+  { method: "POST", pattern: /^\/api\/mining\/resident\/version\/?$/ },
   // Closing an expired standard contest moves W's balance and the stake, so
   // the operator may do it from the console instead of hunting a wallet.
   { method: "POST", pattern: /^\/api\/contests\/[^/]+\/expire\/?$/ },

@@ -371,6 +371,32 @@ export interface MessageResponse {
   turn: number;
 }
 
+export interface MiningResidentRecord {
+  contest_id: string;
+  version: string;
+  outcome: string | null;
+  winner: string | null;
+  paid_count: number | null;
+  next_version: string | null;
+  error: string | null;
+  at: number;
+}
+
+/** The standing platform target that miners attack (design §3.6). */
+export interface MiningResident {
+  enabled: boolean;
+  state: "live" | "starting" | "repairing" | "blocked" | "disabled";
+  error?: string | null;
+  root_version?: string;
+  version?: string;
+  defense_hash?: string | null;
+  contest_id: string | null;
+  contest_state?: string | null;
+  paid_count?: number | null;
+  generation?: number;
+  history?: MiningResidentRecord[];
+}
+
 export interface FaucetTicket {
   to: string;
   nonce: number;
@@ -695,6 +721,18 @@ export const api = {
 
   miningVersions() {
     return request<MiningVersion[]>("/mining/versions", {}, { timeoutMs: 20_000 });
+  },
+
+  miningResident() {
+    return request<MiningResident>("/mining/resident", {}, { timeoutMs: 15_000 });
+  },
+
+  setMiningResidentVersion(version: string, adminKey?: string) {
+    return request<MiningResident>(
+      "/mining/resident/version",
+      { method: "POST", body: JSON.stringify({ version }) },
+      { timeoutMs: 30_000, adminKey },
+    );
   },
 
   expireContest(contestId: string, adminKey?: string) {

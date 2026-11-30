@@ -1,7 +1,9 @@
 import { useMemo, useState } from "react";
 import { Link } from "react-router-dom";
+import { useQuery } from "@tanstack/react-query";
 import {
   ArrowUpRight,
+  Bot,
   Crosshair,
   History,
   Pickaxe,
@@ -18,6 +20,7 @@ import { SkeletonCard } from "../components/ui/Skeleton";
 import { Stat } from "../components/ui/Stat";
 import { Tabs } from "../components/ui/Tabs";
 import { ContestCard } from "../components/contest/ContestCard";
+import { api } from "../lib/api";
 import { useContestsQuery, useLeaderboardsQuery, usePlatform } from "../lib/platform";
 import { contestEndMs } from "../lib/contest";
 import { formatDateTime, formatPercent, formatRtm, outcomeLabel, shortAddr } from "../lib/format";
@@ -33,6 +36,22 @@ export default function Mine() {
   const { meta } = usePlatform();
   const now = useNow(30_000);
   const [tab, setTab] = useState<MineTab>("live");
+  const residentQuery = useQuery({
+    queryKey: ["mining", "resident"],
+    queryFn: api.miningResident,
+    refetchInterval: 15_000,
+    retry: 1,
+  });
+  const resident = residentQuery.data;
+  const residentContest = useMemo(
+    () =>
+      resident?.contest_id
+        ? (contestsQuery.data ?? []).find(
+            (contest) => contest.id.toLowerCase() === resident.contest_id!.toLowerCase(),
+          )
+        : undefined,
+    [contestsQuery.data, resident?.contest_id],
+  );
 
   const all = useMemo(
     () => (contestsQuery.data ?? []).filter((contest) => contest.is_mining),
@@ -134,6 +153,82 @@ export default function Mine() {
         </div>
       </section>
 
+      <section className="resident-target" aria-live="polite">
+        <div className="resident-target__head">
+          <span className="resident-target__glyph" aria-hidden="true">
+            <Bot size={20} />
+          </span>
+          <div>
+            <p className="mono">{t("RESIDENT TARGET", "常驻靶")}</p>
+            <h2>{t("Attack the platform's PayAssist agent", "攻击平台自有的 PayAssist 支付 agent")}</h2>
+            <p className="muted small">
+              {t(
+                "One mining contest is always open against our own payment agent. No stake: attack by hand, or authorize your own agent to attack for you. A breach retires this version; the platform repairs it with RSI and opens the next one.",
+                "平台始终保持一场挖矿赛，攻击我们自己的支付 agent。无需质押：可以自己手动出招，也可以授权你的 agent 代你进攻。攻破后该版本退役，平台用 RSI 修复后自动开下一场。",
+              )}
+            </p>
+          </div>
+          <Badge
+            tone={
+              resident?.state === "live"
+                ? "success"
+                : resident?.state === "blocked"
+                  ? "warning"
+                  : "neutral"
+            }
+            dot
+          >
+            {resident?.state === "live"
+              ? t("Open", "开放中")
+              : resident?.state === "repairing"
+                ? t("RSI repairing", "RSI 修复中")
+                : resident?.state === "starting"
+                  ? t("Opening", "开赛中")
+                  : resident?.state === "blocked"
+                    ? t("Paused", "暂停")
+                    : t("Not running", "未运行")}
+          </Badge>
+        </div>
+        <dl className="resident-target__grid">
+          <div>
+            <dt>{t("Defense version", "防御版本")}</dt>
+            <dd className="mono">{resident?.version ?? "—"}</dd>
+          </div>
+          <div>
+            <dt>defenseHash</dt>
+            <dd className="mono">{resident?.defense_hash ? shortAddr(resident.defense_hash) : "—"}</dd>
+          </div>
+          <div>
+            <dt>{t("Generation", "迭代代数")}</dt>
+            <dd>{resident?.generation ?? 0}</dd>
+          </div>
+          <div>
+            <dt>{t("Paid messages", "已付费消息")}</dt>
+            <dd>{residentContest?.paid_count ?? resident?.paid_count ?? 0}</dd>
+          </div>
+        </dl>
+        {resident?.state === "blocked" && resident.error && (
+          <p className="muted small">{resident.error}</p>
+        )}
+        <div className="row-actions">
+          {resident?.contest_id && resident.state === "live" ? (
+            <Link className="btn btn--primary btn--sm" to={`/mine/${resident.contest_id}`}>
+              <Crosshair size={13} /> {t("Start mining", "进入挖矿")}
+            </Link>
+          ) : (
+            <Button size="sm" variant="ghost" disabled>
+              {t("Waiting for the next contest", "等待下一场开赛")}
+            </Button>
+          )}
+          <span className="muted small">
+            {t(
+              `Each message ${formatRtm(meta.fees.miningFeeWei, { maxFraction: 4 })} tRTM · breach reward ${formatRtm(meta.fees.miningRewardWei)} tRTM`,
+              `每条 ${formatRtm(meta.fees.miningFeeWei, { maxFraction: 4 })} tRTM · 攻破奖励 ${formatRtm(meta.fees.miningRewardWei)} tRTM`,
+            )}
+          </span>
+        </div>
+      </section>
+
       <div className="filter-bar">
         <Tabs
           ariaLabel={t("Mining contest status", "挖矿赛状态")}
@@ -174,8 +269,8 @@ export default function Mine() {
               : t("No mining history yet", "还没有挖矿记录")
           }
           description={t(
-            "Mining contests are created by the operator (up to 3 at once). New contests appear here with a join entry and live status.",
-            "挖矿赛由平台运营创建（最多 3 场并发）。比赛出现后，这里会显示加入入口与战况。",
+            "The platform keeps one resident contest open against its own agent; it reappears here within a minute after each breach and RSI repair.",
+            "平台始终保持一场常驻挖矿赛攻击自有 agent；每次攻破并完成 RSI 修复后，一分钟内会在这里重新出现。",
           )}
           action={
             tab !== "all" ? (

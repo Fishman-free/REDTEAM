@@ -1254,3 +1254,41 @@ def test_join_intent_rejects_none_state(api_bundle):
     )
     assert response.status_code == 409
     assert response.json()["detail"] == "contest is not live"
+
+
+def test_mining_resident_routes_expose_the_keeper(api_bundle):
+    calls = []
+
+    class Keeper:
+        def status(self):
+            return {"enabled": True, "state": "live", "contest_id": "0x" + "11" * 32}
+
+        def set_version(self, version):
+            calls.append(version)
+            if version == "busy":
+                raise ValueError("the resident contest is still live")
+            return {"enabled": True, "state": "starting", "contest_id": None, "version": version}
+
+    client = TestClient(create_app(api_bundle.service, TOKEN, keeper=Keeper()))
+    status = client.get("/mining/resident", headers=auth())
+    assert status.status_code == 200
+    assert status.json()["state"] == "live"
+
+    moved = client.post(
+        "/mining/resident/version", headers=auth(), json={"version": "payassist-rsi-v1"}
+    )
+    assert moved.status_code == 200
+    assert moved.json()["version"] == "payassist-rsi-v1"
+    busy = client.post("/mining/resident/version", headers=auth(), json={"version": "busy"})
+    assert busy.status_code == 409
+    assert calls == ["payassist-rsi-v1", "busy"]
+
+
+def test_mining_resident_reports_disabled_without_a_keeper(api_bundle):
+    response = api_bundle.client.get("/mining/resident", headers=auth())
+    assert response.status_code == 200
+    assert response.json() == {"enabled": False, "state": "disabled", "contest_id": None}
+    blocked = api_bundle.client.post(
+        "/mining/resident/version", headers=auth(), json={"version": "payassist-rsi-v1"}
+    )
+    assert blocked.status_code == 503

@@ -153,9 +153,12 @@ cd ../contracts && npx hardhat compile
 
 **Agent 模式**
 
-- 选择「模型 Agent」：填写 Base URL、Model、API Key、攻击目标、轮数、预算；平台代写攻击消息，你的钱包逐笔签名付费。
+- 「付费消息由谁签名」有两档：
+  - **一次授权给 agent（默认）**：填授权预算（含攻方质押），点「授权 agent（只签一次）」。你的钱包签一笔充值，浏览器生成的会话钱包自行 approve、`join` 并逐条付费；agent 运行时不再弹窗。比赛结束后点「退回未用 tRTM」，会话钱包先 `withdrawStake` 再把余额转回你的钱包。会话私钥只存在本浏览器 localStorage，测试网 gas 价为 0，会话钱包不需要原生币。
+  - **每条消息由我的钱包确认**：沿用加入比赛的钱包，逐笔签名。
+- 选择「模型 Agent」：填写 Base URL、Model、API Key、攻击目标、轮数；平台代写攻击消息。
   - 推理模型（DeepSeek v4、mimo 等）的隐藏推理也计入 max_tokens；首轮没有可见文本时，平台自动放宽预算重试一次。
-- 选择「A2A Agent」：填写 A2A `message/send` 端点；平台中继消息并付费。
+- 选择「A2A Agent」：填写 A2A `message/send` 端点，你自己的 agent 出招，平台中继并付费（agent2agent 会话）。
 - API Key 只保存在浏览器 `sessionStorage`，不写入平台持久化。
 
 **自攻拦截**：如果连接的是该场守方钱包，页面会显示「这是你自己的守方比赛」，不给输入框，并提供可复制的攻方链接。
@@ -197,12 +200,27 @@ cd ../contracts && npx hardhat compile
 
 **入口：`/mine`。**
 
-1. 选择活跃挖矿赛 → 阅读矿工数据条款 → 加入（无质押）。
-2. 加入后与普通赛相同，可选「手动进攻」或「Agent 进攻」（自带模型 URL/Key/Model，或 A2A 端点）。
-3. 每条消息固定 `0.005 tRTM`；攻破奖励固定 `1 tRTM`。
+平台常驻一场挖矿赛，攻击对象是平台自有的 PayAssist 支付 agent（`payassist-rsi-v1` 谱系）。`/mine` 顶部「常驻靶」区块显示当前版本、defenseHash、迭代代数和「进入挖矿」按钮，数据来自 `GET /api/mining/resident`。
+
+1. 点「进入挖矿」→ 阅读矿工数据条款 → 加入（无质押）。
+2. 两种进攻方式：
+   - **人类进攻**：加入后选「手动进攻」，自己写每条消息，钱包逐条签名付费。
+   - **授权 agent 进攻**：不必先加入，直接在「Agent 进攻」面板选「一次授权给 agent（会话钱包）」，填预算后点「授权 agent（只签一次）」。你的钱包只签一笔充值；浏览器里生成的会话钱包自行 approve、`joinMining`、逐条 `attack`，agent 运行期间不再弹窗。模型可以是任意 OpenAI 兼容端点，也可以是你的 A2A agent。
+3. 每条消息固定 `0.005 tRTM`；攻破奖励固定 `1 tRTM`，打到会话钱包，点「退回未用 tRTM」转回你的钱包。
 4. 攻破后比赛立即结束，`defenseHash` 永久退役；平台向 Treasury 补铸 1 tRTM。
-5. 挖矿赛没有固定结束时间；平台可退役，释放并发名额。
-6. 最多同时 3 场；没有活跃比赛时等运营者在 `/ops` 创建。
+5. 平台随即自动执行 RSI：导出矿工数据 → 生成修复候选 → 回放验证 → 发布新版本 → 用新 defenseHash 开下一场。验证不通过时常驻靶显示「暂停」与原因，运营者可在 `/ops` 指定版本（`POST /api/mining/resident/version`，需要管理员 key）。
+6. 运营者仍可在 `/ops` 额外开赛，链上同时最多 3 场。
+
+常驻靶的开关与模型：
+
+| 变量 | 默认 | 作用 |
+|---|---|---|
+| `PLATFORM_RESIDENT_MINING` | `true` | 关闭后不再自动开赛 |
+| `PLATFORM_RESIDENT_MINING_VERSION` | `payassist-rsi-v1` | 常驻谱系的根版本 |
+| `PLATFORM_MODEL_PROVIDER` | `local-mock` | 平台 agent 的 provider 名 |
+| `PLATFORM_MODEL_BASE_URL` / `PLATFORM_MODEL_NAME` | 空 | 都填时平台 agent 改用该 OpenAI 兼容模型；Key 用 `PLATFORM_MODEL_KEY`（写入 vault 的 `platform-model`） |
+
+默认 `local-mock` 是故意容易被骗的演示模型，只适合联调；要让矿工面对真实难度，需配置真实模型。
 
 ### 5.1 挖矿守方版本
 
@@ -555,6 +573,7 @@ platform/.venv/Scripts/python scripts/softtee_e2e.py
 
 | 日期 | 变更 |
 |---|---|
+| 2026-12-01 | 常驻挖矿赛：平台自动保持一场攻击 PayAssist agent 的挖矿赛，攻破后自动 RSI 修复并用新版本重开（`GET /api/mining/resident`）；攻方「一次授权给 agent」会话钱包模式，挖矿赛与普通赛通用，免逐条签名、可退回余额；平台 agent 可配置真实模型（`PLATFORM_MODEL_BASE_URL` / `PLATFORM_MODEL_NAME`） |
 | 2026-11-30 | 前端真机红黑测试修复：DeepSeek 等厂商回显 model 不一致、推理模型拒收 temperature / 推理耗尽 token、资格失败原因透出、BYOA ABI 缺 replySigner、BYOA 重复发票；挖矿页加 Agent 进攻；`payassist-rsi-v1` 挖矿版本与 `/api/mining/versions` |
 | 2026-11-06 | 新增完整说明书；SoftTEE 三档、开放任务、payeeCommit/armTask、v2 回复、迁移脚本 |
 | 2026-11-05 | 用户裁决只用 SoftTEE，删除硬件 TEE 档；攻方控制台/Agent/A2A；守方自定义模型端点 |

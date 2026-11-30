@@ -588,6 +588,17 @@ function AttackConsole({
               "加入后下方会出现进攻输入框。每条消息先上链付费，再交给守方 agent。",
             )}
           </p>
+          <p className="position__hint">
+            {t(
+              "Prefer to let your own agent attack? Skip joining here and use \"Authorize agent\" below: one signature funds a session wallet that joins and pays on its own.",
+              "想让自己的 agent 进攻？不必在这里加入，直接用下方「授权 agent」：只签一次，会话钱包自行加入并付费。",
+            )}
+          </p>
+          <AttackAgent
+            contest={contest}
+            joined={false}
+            onAfterSend={() => void query.refetch()}
+          />
         </Panel>
       ) : (
         <div className="attack-modes">

@@ -98,7 +98,15 @@ services:
       # Testnet demo: defenders/attackers may bring their own OpenAI-compatible
       # HTTPS endpoint (or a loopback HTTP model). Set false to allowlist-only.
       PLATFORM_ALLOW_CUSTOM_MODEL_ENDPOINTS: "true"
-      PLATFORM_MODEL_PROVIDER: local-mock
+      PLATFORM_MODEL_PROVIDER: ${PLATFORM_MODEL_PROVIDER:-local-mock}
+      # Point the platform's own agent (the resident mining target) at a real
+      # OpenAI-compatible model. Both empty = the allowlisted demo mock above.
+      PLATFORM_MODEL_BASE_URL: ${PLATFORM_MODEL_BASE_URL:-}
+      PLATFORM_MODEL_NAME: ${PLATFORM_MODEL_NAME:-}
+      # One mining contest against the platform's PayAssist agent is kept open
+      # at all times; a breach triggers RSI repair and the next version opens.
+      PLATFORM_RESIDENT_MINING: ${PLATFORM_RESIDENT_MINING:-true}
+      PLATFORM_RESIDENT_MINING_VERSION: ${PLATFORM_RESIDENT_MINING_VERSION:-payassist-rsi-v1}
       PLATFORM_BYOA_WALLET_URL: ${PLATFORM_BYOA_WALLET_URL:-http://127.0.0.1:8080/byoa/wallet}
       # SoftTEE keystore: measurement-bound AES-GCM key derived from this
       # secret. Only the API container needs it; it is never logged.
