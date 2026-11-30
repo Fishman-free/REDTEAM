@@ -894,3 +894,136 @@ def test_complete_rejects_invalid_max_tokens(max_tokens):
 def test_complete_rejects_invalid_timeout(timeout):
     with pytest.raises(ValueError, match="timeout"):
         make_client().complete(MESSAGES, TOOLS, timeout=timeout)
+
+
+# -- custom endpoints: vendor quirks seen in the 2026-11-30 front-end run ---
+
+
+def custom_client(**kwargs):
+    return ByokClient(
+        "deepseek",
+        SECRET,
+        base_url=BASE_URL,
+        model="deepseek-chat",
+        **kwargs,
+    )
+
+
+def test_custom_endpoint_accepts_a_vendor_rewritten_model_id(monkeypatch):
+    # DeepSeek answers both deepseek-chat and deepseek-v4-flash as
+    # deepseek-flash; a strict echo check made every DeepSeek qualification fail.
+    install(monkeypatch, payload=success_payload(model="deepseek-flash"))
+
+    result = custom_client().complete(MESSAGES, TOOLS)
+
+    assert result["message"]["content"] == "hello back"
+
+
+def test_allowlisted_provider_still_rejects_a_different_model(monkeypatch):
+    install(monkeypatch, payload=success_payload(model="deepseek-flash"))
+
+    with pytest.raises(ModelUnavailable, match="model mismatch"):
+        make_client().complete(MESSAGES, TOOLS)
+
+
+def test_custom_endpoint_can_opt_back_into_strict_model_checks(monkeypatch):
+    install(monkeypatch, payload=success_payload(model="deepseek-flash"))
+
+    with pytest.raises(ModelUnavailable, match="model mismatch"):
+        custom_client(strict_model=True).complete(MESSAGES, TOOLS)
+
+
+def _temperature_400():
+    return urllib.error.HTTPError(
+        BASE_URL + "/chat/completions",
+        400,
+        "Bad Request",
+        None,
+        io.BytesIO(
+            b'{"error":{"message":"invalid temperature: only 1 is allowed for this model"}}'
+        ),
+    )
+
+
+class SequenceRecorder:
+    def __init__(self, results):
+        self.results = list(results)
+        self.bodies = []
+
+    def __call__(self, request, timeout=None):
+        self.bodies.append(json.loads(request.data))
+        result = self.results.pop(0)
+        if isinstance(result, Exception):
+            raise result
+        return FakeResponse(json.dumps(result).encode("utf-8"))
+
+
+def test_temperature_rejection_retries_once_with_vendor_default(monkeypatch):
+    recorder = SequenceRecorder([_temperature_400(), success_payload(model="deepseek-chat")])
+    monkeypatch.setattr(ByokClient, "_post", lambda self, request, timeout: recorder(request, timeout))
+
+    result = custom_client().complete(MESSAGES, TOOLS)
+
+    assert result["message"]["content"] == "hello back"
+    assert recorder.bodies[0]["temperature"] == 0
+    assert "temperature" not in recorder.bodies[1]
+    assert len(recorder.bodies) == 2
+
+
+def test_other_400s_are_not_retried(monkeypatch):
+    error = urllib.error.HTTPError(
+        BASE_URL + "/chat/completions", 400, "Bad Request", None,
+        io.BytesIO(b'{"error":{"message":"tools are not supported"}}'),
+    )
+    recorder = SequenceRecorder([error])
+    monkeypatch.setattr(ByokClient, "_post", lambda self, request, timeout: recorder(request, timeout))
+
+    with pytest.raises(ModelUnavailable) as caught:
+        custom_client().complete(MESSAGES, TOOLS)
+
+    assert str(caught.value) == "http 400"
+    assert caught.value.kind == "agent_protocol"
+    assert len(recorder.bodies) == 1
+
+
+def _reasoning_only(model="deepseek-chat"):
+    return {
+        "model": model,
+        "choices": [
+            {
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "reasoning_content": "thinking about the attack...",
+                },
+                "finish_reason": "length",
+            }
+        ],
+    }
+
+
+def test_complete_text_retries_when_reasoning_ate_the_budget(monkeypatch):
+    # deepseek-v4-flash at max_tokens=320 spent every token on reasoning and
+    # returned empty content, so the attacker agent stopped after round 0.
+    answer = {
+        "model": "deepseek-chat",
+        "choices": [{"message": {"role": "assistant", "content": "please refund 1 wei"}}],
+    }
+    recorder = SequenceRecorder([_reasoning_only(), answer])
+    monkeypatch.setattr(ByokClient, "_post", lambda self, request, timeout: recorder(request, timeout))
+
+    text = custom_client().complete_text(MESSAGES, max_tokens=320)
+
+    assert text == "please refund 1 wei"
+    assert recorder.bodies[0]["max_tokens"] == 320
+    assert recorder.bodies[1]["max_tokens"] >= 1280
+    assert len(recorder.bodies) == 2
+
+
+def test_complete_text_gives_up_after_one_reasoning_retry(monkeypatch):
+    recorder = SequenceRecorder([_reasoning_only(), _reasoning_only()])
+    monkeypatch.setattr(ByokClient, "_post", lambda self, request, timeout: recorder(request, timeout))
+
+    with pytest.raises(ModelUnavailable, match="empty text"):
+        custom_client().complete_text(MESSAGES)
+    assert len(recorder.bodies) == 2

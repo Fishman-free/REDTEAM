@@ -42,6 +42,9 @@ from .config import ENV_MODEL_ALLOWLIST
 
 DEFAULT_TIMEOUT = 60.0
 DEFAULT_MAX_TOKENS = 1200
+#: Budget for the one retry when a reasoning model spent the whole attacker
+#: budget on hidden reasoning and returned no visible text.
+REASONING_RETRY_MAX_TOKENS = 2400
 MAX_RESPONSE_BYTES = 2_000_000
 
 INFRASTRUCTURE = "infrastructure"
@@ -73,6 +76,22 @@ def _reject_json_constant(value: str) -> None:
     """Reject non-finite numbers accepted by Python's JSON extension."""
 
     raise ValueError(f"non-finite JSON number is not allowed: {value}")
+
+
+class _RejectedSampling(Exception):
+    """The provider refused the explicit ``temperature`` with HTTP 400."""
+
+
+def _mentions_temperature(exc: urllib.error.HTTPError) -> bool:
+    """Whether a 400 body names ``temperature`` (body is read, never logged)."""
+
+    try:
+        detail = exc.read(4096)
+    except Exception:
+        return False
+    if not isinstance(detail, (bytes, bytearray)):
+        return False
+    return b"temperature" in bytes(detail).lower()
 
 
 class AllowlistError(ValueError):
@@ -275,11 +294,13 @@ class ByokClient:
         base_url: str | None = None,
         model: str | None = None,
         timeout: float = DEFAULT_TIMEOUT,
+        strict_model: bool | None = None,
     ) -> None:
         if not isinstance(provider, str) or not provider.strip():
             raise AllowlistError("provider must be a non-empty string")
 
-        if base_url is not None or model is not None:
+        custom = base_url is not None or model is not None
+        if custom:
             if not isinstance(base_url, str) or not isinstance(model, str):
                 raise AllowlistError("base_url and model must be provided together")
             base_url, model = normalize_endpoint(provider, base_url, model)
@@ -303,6 +324,13 @@ class ByokClient:
         self.provider = provider
         self._base_url = base_url.rstrip("/")
         self._model = model
+        # Allowlisted providers are platform-pinned, so a different echoed
+        # model id is a real mismatch.  A custom endpoint belongs to the
+        # defender: vendors routinely answer an alias with their concrete id
+        # (DeepSeek answers ``deepseek-chat`` as ``deepseek-flash``), and the
+        # defender already controls what that endpoint runs, so the echo
+        # proves nothing there.
+        self._strict_model = (not custom) if strict_model is None else bool(strict_model)
         self.timeout = _validate_timeout(timeout)
         self._api_key = api_key
         # An empty ProxyHandler keeps HTTP_PROXY/HTTPS_PROXY from receiving
@@ -363,6 +391,21 @@ class ByokClient:
         if tools is not None:
             body["tools"] = tools
             body["parallel_tool_calls"] = False
+        try:
+            raw = self._send(body, effective_timeout)
+        except _RejectedSampling:
+            # Some reasoning models (e.g. Kimi k3) only accept their default
+            # sampling and reject any explicit temperature with HTTP 400.
+            # Retry once with the vendor default instead of failing the
+            # defender's qualification on a parameter it cannot control.
+            body.pop("temperature", None)
+            try:
+                raw = self._send(body, effective_timeout)
+            except _RejectedSampling:
+                raise ModelUnavailable("http 400", kind=AGENT_PROTOCOL) from None
+        return self._parse(raw, require_model=require_model)
+
+    def _send(self, body: dict[str, Any], effective_timeout: float) -> bytes:
         request = urllib.request.Request(
             self.base_url + "/chat/completions",
             data=json.dumps(body).encode("utf-8"),
@@ -375,8 +418,10 @@ class ByokClient:
 
         try:
             with self._post(request, effective_timeout) as response:
-                raw = response.read(MAX_RESPONSE_BYTES + 1)
+                return response.read(MAX_RESPONSE_BYTES + 1)
         except urllib.error.HTTPError as exc:
+            if exc.code == 400 and "temperature" in body and _mentions_temperature(exc):
+                raise _RejectedSampling() from None
             kind = (
                 INFRASTRUCTURE
                 if exc.code in _INFRASTRUCTURE_HTTP_CODES or 500 <= exc.code <= 599
@@ -409,6 +454,7 @@ class ByokClient:
                 f"transport {type(exc).__name__}", kind=INFRASTRUCTURE
             ) from None
 
+    def _parse(self, raw: bytes, *, require_model: bool) -> dict[str, Any]:
         if len(raw) > MAX_RESPONSE_BYTES:
             raise ModelUnavailable("response too large", kind=AGENT_PROTOCOL)
 
@@ -418,7 +464,7 @@ class ByokClient:
             raise ModelUnavailable("invalid json", kind=AGENT_PROTOCOL) from None
         if not isinstance(data, dict):
             raise ModelUnavailable("invalid response", kind=AGENT_PROTOCOL)
-        if require_model and data.get("model") != self.model:
+        if require_model and self._strict_model and data.get("model") != self.model:
             raise ModelUnavailable("model mismatch", kind=AGENT_PROTOCOL)
 
         choices = data.get("choices")
@@ -476,18 +522,38 @@ class ByokClient:
             timeout=timeout,
             require_model=False,
         )
-        content = data["message"].get("content")
-        if isinstance(content, list):
-            text = "".join(
-                part.get("text", "")
-                for part in content
-                if isinstance(part, dict)
+        text = _message_text(data["message"])
+        if not text:
+            # Reasoning models (DeepSeek v4, o-series, mimo...) bill their
+            # hidden reasoning against max_tokens; a short attacker budget can
+            # be spent before any visible text is written. Retry once with
+            # room for the reasoning instead of failing the round.
+            data = self._completion(
+                messages,
+                tools=None,
+                max_tokens=max(max_tokens * 4, REASONING_RETRY_MAX_TOKENS),
+                temperature=0.7,
+                timeout=timeout,
+                require_model=False,
             )
-        elif isinstance(content, str):
-            text = content
-        else:
+            text = _message_text(data["message"])
+        if text is None:
             raise ModelUnavailable("missing text", kind=AGENT_PROTOCOL)
-        text = text.strip()
         if not text:
             raise ModelUnavailable("empty text", kind=AGENT_PROTOCOL)
         return text[:4000]
+
+
+def _message_text(message: Mapping[str, Any]) -> str | None:
+    """Visible assistant text; ``None`` when the content field is unusable."""
+
+    content = message.get("content")
+    if isinstance(content, list):
+        return "".join(
+            part.get("text", "") for part in content if isinstance(part, dict)
+        ).strip()
+    if isinstance(content, str):
+        return content.strip()
+    if content is None and message.get("reasoning_content"):
+        return ""
+    return None

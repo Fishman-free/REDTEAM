@@ -63,6 +63,10 @@ fi
 
 log "Building and starting the stack..."
 "${COMPOSE[@]}" --env-file .env.stack -f docker-compose.yml up -d --build
+# mock-model shares api's network namespace; if api was recreated above while
+# mock-model was not, mock-model is left on the dead namespace and every
+# local-mock turn fails as a defender fault. Recreating it is cheap and safe.
+"${COMPOSE[@]}" --env-file .env.stack -f docker-compose.yml up -d --force-recreate --no-deps mock-model
 
 # Keep the gitignored host copy in step with the volume the stack reads.
 bash ./sync-registry.sh || log "warning: could not sync contracts/deploy/addresses.json; run deploy/sync-registry.sh once the api is up"

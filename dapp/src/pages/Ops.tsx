@@ -14,7 +14,7 @@ import {
   Terminal,
   TriangleAlert,
 } from "lucide-react";
-import { api, type MiningContestResult, type PublishResult } from "../lib/api";
+import { api, type MiningContestResult, type MiningVersion, type PublishResult } from "../lib/api";
 import type {
   RsiCandidate,
   RsiCase,
@@ -42,7 +42,26 @@ export default function Ops() {
   );
   const [draftKey, setDraftKey] = useState("");
   const [unlocked, setUnlocked] = useState(Boolean(adminKey));
-  const [version, setVersion] = useState("e2e-mining");
+  const [version, setVersion] = useState("payassist-rsi-v1");
+  const [miningVersions, setMiningVersions] = useState<MiningVersion[]>([]);
+  useEffect(() => {
+    let live = true;
+    api
+      .miningVersions()
+      .then((rows) => {
+        if (!live) return;
+        setMiningVersions(rows);
+        const usable = rows.find((row) => row.name === "payassist-rsi-v1" && row.status === "available")
+          ?? rows.find((row) => row.status === "available");
+        if (usable) setVersion(usable.name);
+      })
+      .catch(() => {
+        // Older API without /mining/versions: the free-text field stays.
+      });
+    return () => {
+      live = false;
+    };
+  }, []);
   const [selectedContest, setSelectedContest] = useState("");
   const [miningResult, setMiningResult] = useState<MiningContestResult | null>(null);
   const [publishResult, setPublishResult] = useState<PublishResult | null>(null);
@@ -63,6 +82,20 @@ export default function Ops() {
   const contestsQuery = useContestsQuery();
   const { toast } = useToast();
   const { t } = useI18n();
+
+  const versionStatus = (status: MiningVersion["status"]) =>
+    status === "available"
+      ? t("available", "可用")
+      : status === "active"
+        ? t("in use", "使用中")
+        : status === "retired"
+          ? t("retired", "已退役")
+          : t("unknown", "未知");
+  const versionOptions = miningVersions.map((row) => ({
+    value: row.name,
+    label: `${row.name} · ${versionStatus(row.status)}`,
+  }));
+  const selectedVersion = miningVersions.find((row) => row.name === version);
 
   const endedContests = useMemo(
     () =>
@@ -532,15 +565,29 @@ export default function Ops() {
               `平台使用自持 agent 与固定 1 tRTM 奖励。并发上限 ${meta.limits.maxActiveMining} 场；defenseHash 退役后不可复用。`,
             )}
           </p>
-          <TextField
-            label={t("Agent version", "Agent 版本")}
-            value={version}
-            onChange={(event) => setVersion(event.target.value)}
-            hint={t(
-              "Lowercase letters, digits, underscores or hyphens; must match an agent version loaded by the platform",
-              "小写字母/数字/下划线/短横线；对应平台已加载的 agent version",
-            )}
-          />
+          {versionOptions.length > 0 ? (
+            <SelectField
+              label={t("Agent version", "Agent 版本")}
+              value={version}
+              onChange={(event) => setVersion(event.target.value)}
+              options={versionOptions}
+              hint={
+                selectedVersion
+                  ? `${selectedVersion.description || selectedVersion.name} · defenseHash ${selectedVersion.defense_hash.slice(0, 12)}…`
+                  : t("Versions loaded by the platform", "平台已加载的 agent 版本")
+              }
+            />
+          ) : (
+            <TextField
+              label={t("Agent version", "Agent 版本")}
+              value={version}
+              onChange={(event) => setVersion(event.target.value)}
+              hint={t(
+                "Lowercase letters, digits, underscores or hyphens; must match an agent version loaded by the platform",
+                "小写字母/数字/下划线/短横线；对应平台已加载的 agent version",
+              )}
+            />
+          )}
           <Button
             block
             loading={busy === "mining"}

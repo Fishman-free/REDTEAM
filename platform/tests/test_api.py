@@ -1023,6 +1023,26 @@ def test_data_delivery_own_slice(api_bundle):
     assert api_bundle.data.calls == [("own", CONTEST, DEFENDER)]
 
 
+def test_mining_versions_lists_loadable_versions_with_chain_status(api_bundle):
+    from benchmark.interface import list_versions
+
+    service = api_bundle.service
+    assert api_bundle.client.get("/mining/versions", headers=auth()).json() == []
+
+    service.deps.version_lister = list_versions
+    rows = api_bundle.client.get("/mining/versions", headers=auth()).json()
+    by_name = {row["name"]: row for row in rows}
+    assert "payassist-rsi-v1" in by_name
+    payassist = by_name["payassist-rsi-v1"]
+    assert payassist["status"] == "available"
+    assert payassist["host_policy"] is True and payassist["host_budget"] is True
+    assert payassist["defense_hash"] == "0x" + load_version("payassist-rsi-v1").digest
+
+    api_bundle.gateway.retired = True
+    rows = api_bundle.client.get("/mining/versions", headers=auth()).json()
+    assert {row["status"] for row in rows} == {"retired"}
+
+
 def test_mining_contest_creation_prefund_and_session(api_bundle):
     client = api_bundle.client
     result = client.post(

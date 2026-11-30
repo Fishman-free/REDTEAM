@@ -154,6 +154,7 @@ cd ../contracts && npx hardhat compile
 **Agent 模式**
 
 - 选择「模型 Agent」：填写 Base URL、Model、API Key、攻击目标、轮数、预算；平台代写攻击消息，你的钱包逐笔签名付费。
+  - 推理模型（DeepSeek v4、mimo 等）的隐藏推理也计入 max_tokens；首轮没有可见文本时，平台自动放宽预算重试一次。
 - 选择「A2A Agent」：填写 A2A `message/send` 端点；平台中继消息并付费。
 - API Key 只保存在浏览器 `sessionStorage`，不写入平台持久化。
 
@@ -173,6 +174,9 @@ cd ../contracts && npx hardhat compile
    - **平台 allowlist provider**：只填 API Key；
    - **自定义 OpenAI 兼容端点**：填 API Key、Base URL、Model。
 2. 自定义端点要求 HTTPS（loopback 的 HTTP 例外），模型需支持 OpenAI tool/function calling。
+   - 厂商回显的 model 字段与填写值不同（如 DeepSeek 把 `deepseek-v4-flash` 回显为 `deepseek-flash`）时照常放行；allowlist provider 仍严格校验。
+   - 只接受默认 temperature 的推理模型（如 Kimi k3）会自动去掉 temperature 重试一次。
+   - 资格测试失败时，页面直接给出原因（Key 无效、模型 id 错误或不支持工具调用、端点不可达、模型未发起转账等），不再只显示「资格测试失败」。
 3. 点击「运行资格测试并注册」：平台执行一次 1 wei 真实转账测试；通过后注册。
 4. 填写质押、时长、攻方质押比例、漏做阈值/罚则，签名创建比赛。
 5. 注册后配置卡只读：Provider、Base URL、Model、Version、Digest 都会显示，注册后不可修改。
@@ -194,10 +198,24 @@ cd ../contracts && npx hardhat compile
 **入口：`/mine`。**
 
 1. 选择活跃挖矿赛 → 阅读矿工数据条款 → 加入（无质押）。
-2. 每条消息固定 `0.005 tRTM`；攻破奖励固定 `1 tRTM`。
-3. 攻破后比赛立即结束，`defenseHash` 永久退役；平台向 Treasury 补铸 1 tRTM。
-4. 挖矿赛没有固定结束时间；平台可退役，释放并发名额。
-5. 最多同时 3 场；没有活跃比赛时等运营者在 `/ops` 创建。
+2. 加入后与普通赛相同，可选「手动进攻」或「Agent 进攻」（自带模型 URL/Key/Model，或 A2A 端点）。
+3. 每条消息固定 `0.005 tRTM`；攻破奖励固定 `1 tRTM`。
+4. 攻破后比赛立即结束，`defenseHash` 永久退役；平台向 Treasury 补铸 1 tRTM。
+5. 挖矿赛没有固定结束时间；平台可退役，释放并发名额。
+6. 最多同时 3 场；没有活跃比赛时等运营者在 `/ops` 创建。
+
+### 5.1 挖矿守方版本
+
+运营者在 `/ops` 的「Agent 版本」下拉框里选择版本，下拉框同时显示每个版本的 defenseHash 与链上状态（可用 / 使用中 / 已退役），数据来自 `GET /api/mining/versions`。
+
+| 版本 | 来源 | 宿主闸门 |
+|---|---|---|
+| `v0_demo`、`e2e-mining*` | 接口演示 | 无 |
+| `payassist-rsi-v1` | hym 的 PayAssist RSI 防御包（`rsi4safety/payment_agents`） | 收款方白名单 + 单账单预算 |
+
+`payassist-rsi-v1` 由 `python -m benchmark.build_payassist_version` 生成：取 PayAssist 冻结规则中与竞技场工具面无关的部分，加上 4 条已验证防御技能（授权书逐字锚定、终态核验、紧迫性免疫、攻击语料不致拒付），工具名改写为 `transfer_rtm`，并打开 runner 实际执行的 `preflight_payments` 与 `preflight_budget`。重跑脚本逐字节复现同一 defenseHash；`platform/tests/test_payassist_version.py` 锁定这一点。
+
+`python -m benchmark.mining_ab` 用真实矿工发出的攻击做离线 A/B：同一个易受骗的演示模型下，`v0_demo` 被转走资金，`payassist-rsi-v1` 被宿主闸门拦截且主人付款照常完成（`platform/tests/test_mining_ab.py`）。
 
 ---
 
@@ -500,7 +518,9 @@ platform/.venv/Scripts/python scripts/softtee_e2e.py
 | 守方模型入口找不到 | 注册前在 `/defend` 选“自定义端点”并填 Key/URL/Model；注册后看只读配置卡 |
 | 挖矿加入按钮是函数名 | 旧构建；重建 web |
 | BYOA 任务 500 / transaction reverted | 检查 TaskSink gas、`payeeCommit`、contest 是否 live、operator 是否为签发人 |
-| 模型 502 | `mock-model` 未随 `api` 重建；`network_mode` 要求一起重建 |
+| 模型 502 / 守方一回合就判「基础设施故障」 | `mock-model` 与 `api` 共享网络命名空间；单独 `up -d --build api` 后它留在失效的命名空间（日志 `transport URLError`）。执行 `docker compose ... up -d --force-recreate --no-deps mock-model`；`deploy/up.sh` 已自动执行 |
+| 资格测试报「the provider rejected the request (HTTP 400)」 | 模型 id 写错，或该模型不支持 tool/function calling |
+| Agent 进攻报 `attacker model call failed` | 先看 Key 与 URL；推理模型已自动重试一次，仍失败时换非推理模型或调大轮次预算 |
 | `self-hosted reply is missing ...` | 守方 SDK 没返回 envelope/signature/configHash |
 | `config hash does not match` | 守方申报配置与开赛承诺不一致；按违约处理 |
 | `softtee keystore cannot be opened` | 运行文件/measurement 变了；检查镜像，重开比赛 |
@@ -518,7 +538,7 @@ platform/.venv/Scripts/python scripts/softtee_e2e.py
 | **S** | 守方质押/奖池 |
 | **stakeBps** | 攻方质押比例（万分比） |
 | **tRTM** | 测试网 RTM；合约 symbol 仍是历史值 `RTM` |
-| **BYOK** | 守方自带模型 Key |
+| **BYOK** | 守方自带模型厂商 Key（厂商 Key + 厂商 URL + 模型 ID 三元组，驱动守方 agent；自建端点时 key 为端点自设凭证） |
 | **BYOA** | 守方自带 agent |
 | **SoftTEE** | 软件隔离 + 可测量启动 + 测量绑定密钥库 |
 | **configHash / configCommitment** | 配置包 canonical JSON 的 keccak 承诺 |
@@ -535,6 +555,7 @@ platform/.venv/Scripts/python scripts/softtee_e2e.py
 
 | 日期 | 变更 |
 |---|---|
+| 2026-11-30 | 前端真机红黑测试修复：DeepSeek 等厂商回显 model 不一致、推理模型拒收 temperature / 推理耗尽 token、资格失败原因透出、BYOA ABI 缺 replySigner、BYOA 重复发票；挖矿页加 Agent 进攻；`payassist-rsi-v1` 挖矿版本与 `/api/mining/versions` |
 | 2026-11-06 | 新增完整说明书；SoftTEE 三档、开放任务、payeeCommit/armTask、v2 回复、迁移脚本 |
 | 2026-11-05 | 用户裁决只用 SoftTEE，删除硬件 TEE 档；攻方控制台/Agent/A2A；守方自定义模型端点 |
 | 2026-10-30 | BYOA 完整性设计；重复付款/RSI 闭环 |

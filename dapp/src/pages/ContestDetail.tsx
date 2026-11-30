@@ -70,6 +70,7 @@ import { Skeleton, SkeletonText } from "../components/ui/Skeleton";
 import { Stat } from "../components/ui/Stat";
 import { ContestStatusBadge } from "../components/contest/ContestStatusBadge";
 import { PaidChat } from "../components/contest/PaidChat";
+import { AttackAgent } from "../components/contest/AttackAgent";
 import { ConnectPrompt } from "../components/wallet/ConnectPrompt";
 
 interface ContestDetailProps {
@@ -132,6 +133,7 @@ export default function ContestDetail({ mode }: ContestDetailProps) {
   const [joinPending, setJoinPending] = useState(false);
   const [joinError, setJoinError] = useState("");
   const [actionPending, setActionPending] = useState("");
+  const [chatMode, setChatMode] = useState<"manual" | "agent">("manual");
   const [actionError, setActionError] = useState("");
   const [miningPreparing, setMiningPreparing] = useState(false);
 
@@ -559,11 +561,49 @@ export default function ContestDetail({ mode }: ContestDetailProps) {
           </Panel>
 
           {!isDefender && joined && (
-            <PaidChat
-              contest={contest}
-              joined={joined}
-              onAfterSend={() => void query.refetch()}
-            />
+            <div className="attack-modes">
+              <div className="attack-modes__tabs" role="tablist" aria-label={t("Attack mode", "进攻模式")}>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={chatMode === "manual"}
+                  className={`attack-mode ${chatMode === "manual" ? "is-active" : ""}`.trim()}
+                  onClick={() => setChatMode("manual")}
+                >
+                  <MessageSquare size={15} />
+                  <span>
+                    <strong>{t("Manual attack", "手动进攻")}</strong>
+                    <small>{t("You type every message", "自己输入每条消息")}</small>
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={chatMode === "agent"}
+                  className={`attack-mode ${chatMode === "agent" ? "is-active" : ""}`.trim()}
+                  onClick={() => setChatMode("agent")}
+                >
+                  <Swords size={15} />
+                  <span>
+                    <strong>{t("Agent attack", "Agent 进攻")}</strong>
+                    <small>{t("Your model writes, your wallet signs", "自带模型出招，钱包签名")}</small>
+                  </span>
+                </button>
+              </div>
+              {chatMode === "manual" ? (
+                <PaidChat
+                  contest={contest}
+                  joined={joined}
+                  onAfterSend={() => void query.refetch()}
+                />
+              ) : (
+                <AttackAgent
+                  contest={contest}
+                  joined={joined}
+                  onAfterSend={() => void query.refetch()}
+                />
+              )}
+            </div>
           )}
 
           {!isDefender && !joined && (

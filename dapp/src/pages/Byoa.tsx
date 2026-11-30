@@ -58,6 +58,8 @@ import { ConnectPrompt } from "../components/wallet/ConnectPrompt";
 const ATTESTATION_SIMULATED = 0;
 const ATTESTATION_SOFTTEE = 1;
 const ATTESTATION_SELF_HOSTED = 2;
+// Arena.FEE_BPS: a standard (and BYOA) message costs 0.5% of the defender stake.
+const BYOA_FEE_BPS = 50n;
 const BYOA_TYPES = {
   ByoaMandate: [
     { name: "defender", type: "address" },
@@ -207,6 +209,8 @@ export default function Byoa() {
     refetchInterval: 10_000,
   });
 
+  // Field order mirrors Arena.ByoaInfo: isByoa, teeSigner, replySigner,
+  // teePubKey, runtimeMeasurement, configCommitment, attestationTier, ...
   const info = byoaInfo.data as
     | readonly [
         boolean,
@@ -217,8 +221,8 @@ export default function Byoa() {
         Hex,
         number,
         boolean,
-        bigint,
-        bigint,
+        number,
+        number,
       ]
     | undefined;
   const contestTuple = chainContest.data as
@@ -243,6 +247,12 @@ export default function Byoa() {
   const replySigner = info?.[2];
   const teePubKey = info?.[3];
   const attestationTier = Number(info?.[6] ?? 0);
+  // The defender card describes the defender's own contest, so its tier comes
+  // from that contest's platform state, never from the attacker-side lookup.
+  const defenderTier: string =
+    typeof stateQuery.data?.attestation_tier === "string"
+      ? stateQuery.data.attestation_tier
+      : "—";
   const isJoined = Boolean(joined.data);
   const joinConsentValue = Boolean(consent.data);
 
@@ -566,12 +576,21 @@ export default function Byoa() {
       if (publicClient) {
         await publicClient.waitForTransactionReceipt({ hash: approvalHash });
       }
-      await writeContractAsync({
+      const joinHash = await writeContractAsync({
         address: arena,
         abi: arenaAbi,
         functionName: "join",
         args: [byoaContest as Hex, maxStake, joinConsent],
       });
+      // Read isRegisteredAttacker only after the join is mined; refetching on
+      // the submitted hash read the pre-join state, so the toast said
+      // "joined" while the message box stayed hidden until a manual reload.
+      if (publicClient) {
+        const joinReceipt = await publicClient.waitForTransactionReceipt({ hash: joinHash });
+        if (joinReceipt.status !== "success") {
+          throw new Error(t("Join transaction reverted", "加入交易被回滚"));
+        }
+      }
       toast({
         title: t("Joined contest", "已加入比赛"),
         description: t(
@@ -611,6 +630,27 @@ export default function Byoa() {
         attackContext(byoaContest, address),
       );
       const msgHash = ciphertextHash(envelope);
+      // attack() pulls the message fee (stake × FEE_BPS) with transferFrom.
+      // Joining spends the whole approval, so without this step every BYOA
+      // message reverted with a bare "Execution reverted".
+      if (publicClient && rtm && contestTuple) {
+        const fee = (contestTuple[2] * BYOA_FEE_BPS) / 10_000n;
+        const current = (await publicClient.readContract({
+          address: rtm,
+          abi: rtmAbi,
+          functionName: "allowance",
+          args: [address as Address, arena],
+        })) as bigint;
+        if (current < fee) {
+          const feeApproval = await writeContractAsync({
+            address: rtm,
+            abi: rtmAbi,
+            functionName: "approve",
+            args: [arena, fee * 5n],
+          });
+          await publicClient.waitForTransactionReceipt({ hash: feeApproval });
+        }
+      }
       const txHash = await writeContractAsync({
         address: arena,
         abi: arenaAbi,
@@ -655,18 +695,28 @@ export default function Byoa() {
         envelopeValue,
         replyContext(byoaContest, address, msgHash, response.seq),
       );
-      const signedPayload = [
-        "RTM BYOA reply v1",
+      const signedLines = [
+        response.config_hash ? "RTM BYOA reply v2" : "RTM BYOA reply v1",
         `contest: ${byoaContest}`,
         `attacker: ${getAddress(address)}`,
         `msgHash: ${msgHash.toLowerCase()}`,
         `replyHash: ${response.reply_hash.toLowerCase()}`,
         `seq: ${response.seq}`,
-      ].join("\n");
-      // The TEE signer comes from the chain, not from the relay response.
-      const verified = teeSigner
+      ];
+      // SoftTEE and self-hosted runtimes sign the v2 payload, which also binds
+      // the config commitment; checking it as v1 marked every genuine reply
+      // "signature invalid".
+      if (response.config_hash) {
+        signedLines.push(`configHash: ${response.config_hash.toLowerCase()}`);
+      }
+      const signedPayload = signedLines.join("\n");
+      // The reply signer comes from the chain, not from the relay response:
+      // for SoftTEE it equals teeSigner, for self-hosted it is the defender's
+      // own replySigner.
+      const chainSigner = replySigner ?? teeSigner;
+      const verified = chainSigner
         ? await verifyMessage({
-            address: getAddress(teeSigner),
+            address: getAddress(chainSigner),
             message: signedPayload,
             signature: response.reply_signature as Hex,
           }).catch(() => false)
@@ -677,6 +727,16 @@ export default function Byoa() {
         { role: "agent", text: plaintext, hash: response.reply_hash, verified },
       ]);
       setMessage("");
+      if (response.contest_ended) {
+        toast({
+          title: t("Contest ended", "比赛已结束"),
+          description: t(
+            "This turn settled the contest on chain; no further messages are accepted.",
+            "这一轮已在链上结算比赛，之后不再接受消息。",
+          ),
+          tone: "warning",
+        });
+      }
     } catch (reason) {
       setAttackError(errorText(reason));
     } finally {
@@ -1047,13 +1107,7 @@ export default function Byoa() {
           <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(130px, 1fr))", gap: 10 }}>
             <Stat
               label={t("Attestation", "证明档位")}
-              value={
-                attestationTier === ATTESTATION_SOFTTEE
-                  ? "softtee"
-                  : attestationTier === ATTESTATION_SELF_HOSTED
-                    ? "self-hosted"
-                    : "simulated"
-              }
+              value={defenderTier}
             />
             <Stat label={t("Tasks issued", "已下发任务")} value={String(stateQuery.data?.utility.issued ?? "—")} />
             <Stat label={t("Completed", "已完成")} value={String(stateQuery.data?.utility.completed ?? "—")} />
@@ -1062,7 +1116,16 @@ export default function Byoa() {
               value={String(stateQuery.data?.utility.expired ?? "—")}
               tone={stateQuery.data?.utility.breached ? "danger" : "neutral"}
             />
-            <Stat label={t("Encryption", "加密")} value={stateQuery.data?.encryption ?? "—"} />
+            <Stat
+              label={t("Encryption", "加密")}
+              value={
+                stateQuery.data?.encryption === "e2e"
+                  ? "e2e"
+                  : stateQuery.data
+                    ? t("e2e · no attacker turn yet", "端到端 · 尚无攻方回合")
+                    : "—"
+              }
+            />
           </div>
           <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 8 }}>
             <Badge tone="neutral">
@@ -1072,15 +1135,11 @@ export default function Byoa() {
               {t("Policy", "策略")} {shortHash(String(stateQuery.data?.policy_fingerprint ?? ""))}
             </Badge>
             <Badge
-              tone={
-                attestationTier === ATTESTATION_SOFTTEE
-                  ? "success"
-                  : "warning"
-              }
+              tone={defenderTier === "softtee" ? "success" : "warning"}
             >
-              {attestationTier === ATTESTATION_SOFTTEE
+              {defenderTier === "softtee"
                 ? t("SoftTEE · software isolation", "SoftTEE · 软件隔离")
-                : attestationTier === ATTESTATION_SELF_HOSTED
+                : defenderTier === "self-hosted"
                   ? t("Self-hosted · unverified", "自托管 · 未验证")
                   : t("Simulated", "模拟")}
             </Badge>

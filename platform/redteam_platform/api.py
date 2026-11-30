@@ -41,7 +41,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 from web3 import Web3
 
-from benchmark.interface import VERSIONS_DIR, AgentVersion, load_version
+from benchmark.interface import VERSIONS_DIR, AgentVersion, list_versions, load_version
 
 from ._jsonl import ensure_directory
 from .agent_tools import WalletTools
@@ -375,6 +375,7 @@ class ApiDeps:
     faucet_drip: int = 0
     data_service: Any | None = None
     version_loader: Callable[[str], AgentVersion] | None = None
+    version_lister: Callable[[], list[str]] | None = None
     platform_client_factory: Callable[[], Any] | None = None
     # (provider, api_key, base_url, model) -> OpenAI-compatible client.
     custom_model_factory: Callable[[str, str, str, str], Any] | None = None
@@ -1434,6 +1435,43 @@ class PlatformService:
 
     # -- mining ---------------------------------------------------------
 
+    def mining_versions(self) -> list[dict[str, Any]]:
+        """Loadable agent versions with their on-chain availability.
+
+        Lets the operator pick a version instead of guessing a name, and shows
+        up front whether its defenseHash is retired or already in use.
+        """
+
+        if self.deps.version_loader is None or self.deps.version_lister is None:
+            return []
+        rows: list[dict[str, Any]] = []
+        for name in self.deps.version_lister():
+            try:
+                version = self.deps.version_loader(name)
+            except Exception:
+                continue
+            defense_hash = "0x" + version.digest
+            status = "available"
+            try:
+                if self.gateway.defense_hash_retired(defense_hash):
+                    status = "retired"
+                elif self.gateway.active_defense_hash(defense_hash) != ZERO_HASH:
+                    status = "active"
+            except Exception:
+                status = "unknown"
+            runtime = version.defense.get("runtime", {})
+            rows.append(
+                {
+                    "name": version.name,
+                    "description": version.description,
+                    "defense_hash": defense_hash,
+                    "status": status,
+                    "host_policy": bool(runtime.get("preflight_payments")),
+                    "host_budget": bool(runtime.get("preflight_budget")),
+                }
+            )
+        return rows
+
     def create_mining_contest(self, payload: MiningContestRequest) -> dict[str, Any]:
         if self.deps.version_loader is None:
             raise ApiError(503, "version loader is not configured")
@@ -1740,6 +1778,10 @@ def create_app(
     @app.post("/mining/contests", status_code=201, dependencies=[Depends(require_auth)])
     def create_mining(payload: MiningContestRequest) -> dict[str, Any]:
         return service.create_mining_contest(payload)
+
+    @app.get("/mining/versions", dependencies=[Depends(require_auth)])
+    def mining_versions() -> list[dict[str, Any]]:
+        return service.mining_versions()
 
     @app.post("/mining/join-intent", dependencies=[Depends(require_auth)])
     def mining_join(payload: MiningJoinRequest) -> dict[str, Any]:
@@ -2240,6 +2282,7 @@ def build_app(
             faucet_drip=int(faucet_drip_wei),
             data_service=data_service,
             version_loader=load_version,
+            version_lister=list_versions,
             platform_client_factory=platform_client_factory,
             state_store=PlatformStateStore(settings.data_dir / "platform-state.sqlite3"),
         )

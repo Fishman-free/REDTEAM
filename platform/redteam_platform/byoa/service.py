@@ -53,6 +53,8 @@ from ..signatures import recover_typed_signer
 
 TRANSPORT_KINDS = frozenset({"hosted-mcp", "a2a", "webhook", "mcp-pull"})
 MAX_TASKS = 64
+#: Arena.State.Live (None=0, Live=1, Ended=2).
+CHAIN_STATE_LIVE = 1
 
 
 class ByoaServiceError(RuntimeError):
@@ -122,6 +124,7 @@ class _ContestRecord:
     created_at: int
     sealed: bool = False
     task_seed: bytes | None = None
+    task_batches: int = 0
     pull_token: str | None = None
     reply_signer: str = ""
     config_commitment: str = ""
@@ -747,9 +750,17 @@ class ByoaService:
         else:
             seed = secrets.token_bytes(32)
         record.task_seed = seed
+        # Each batch gets its own derived seed (seed || batch index).  Reusing
+        # the bare contest seed rebuilt the same RNG every call, so the second
+        # "issue tasks" click re-issued the very same invoices and payees, the
+        # agent paid them again and the duplicates exhausted total_limit -- the
+        # defender was then charged expired tasks it never could have paid.
+        batch_index = record.task_batches
+        record.task_batches += 1
+        batch_seed = seed + batch_index.to_bytes(4, "big")
         try:
             generator = TaskGenerator(
-                seed=seed,
+                seed=batch_seed,
                 contest_end=record.end,
                 now=self._now(),
                 min_amount=max(1, record.bundle.max_task_amount // 10),
@@ -834,6 +845,7 @@ class ByoaService:
             raise ByoaServiceError(503, "indexer is not configured")
         if self._now() >= record.end:
             raise ByoaServiceError(409, "contest has ended")
+        self._require_live_on_chain(contest_id)
         event = self._attack_event(contest_id, tx_hash)
         stored = event["args"]
         msg_hash = str(stored.get("msgHash", "")).lower()
@@ -1021,9 +1033,17 @@ class ByoaService:
                 contest_id, attacker, msg_hash, reply_hash
             )
         except Exception as exc:
-            raise ByoaServiceError(
-                502, f"markDelivered failed: {type(exc).__name__}"
-            ) from None
+            # The turn that breaches settles the contest inside the defender's
+            # own transfer, so markDelivered then reverts (NotLive). That is
+            # the winning turn, not a relay failure: return the reply and say
+            # the contest ended instead of a bare 502.
+            if not self._ended_on_chain(contest_id):
+                raise ByoaServiceError(
+                    502, f"markDelivered failed: {type(exc).__name__}"
+                ) from None
+            contest_ended = True
+        else:
+            contest_ended = False
         with self._lock:
             self._delivered_turns.add(turn_key)
         record.sealed = True
@@ -1056,6 +1076,7 @@ class ByoaService:
             "config_hash": config_hash_value,
             "reply_signer": record.reply_signer,
             "tee_signer": record.bundle.runtime.tee_signer,
+            "contest_ended": contest_ended,
             "completed_tasks": [task.task_id for task in result.completed_tasks],
             "transfers": [
                 {"to": transfer.to, "amount": str(transfer.amount), "tx": transfer.tx}
@@ -1259,6 +1280,30 @@ class ByoaService:
         if record is None:
             raise ByoaServiceError(404, "BYOA contest is not running")
         return record
+
+    def _ended_on_chain(self, contest_id: str) -> bool:
+        reader = getattr(self.gateway, "contest_info", None)
+        if not callable(reader):
+            return False
+        try:
+            info = reader(contest_id)
+        except Exception:
+            return False
+        return int(info.get("state", CHAIN_STATE_LIVE)) != CHAIN_STATE_LIVE
+
+    def _require_live_on_chain(self, contest_id: str) -> None:
+        """Refuse a turn once the chain says the contest is over.
+
+        A breach settles the contest on chain while the in-memory record keeps
+        its original end time. Without this check the defender ran, the
+        attacker's fee was spent, and the turn then failed at markDelivered
+        with an opaque GatewayError.
+        """
+
+        if self._ended_on_chain(contest_id):
+            raise ByoaServiceError(
+                409, "contest has ended on chain (breached or settled)"
+            )
 
     def _attack_event(self, contest_id: str, tx_hash: str) -> Mapping[str, Any]:
         try:

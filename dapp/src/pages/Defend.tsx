@@ -299,14 +299,21 @@ export default function Defend() {
   const now = useNow(30_000);
 
   useEffect(() => {
-    if (meta.providers.length > 0 && !meta.providers.includes(provider)) {
+    // Only the allowlist picker is constrained to meta.providers; in custom
+    // mode the provider field is a free-text label and must keep what the
+    // user typed (it used to snap back to the first allowlisted provider).
+    if (
+      modelMode === "allowlist" &&
+      meta.providers.length > 0 &&
+      !meta.providers.includes(provider)
+    ) {
       setProvider(meta.providers[0]);
     }
     if (meta.providers.length === 0) {
       setModelMode("custom");
       setProvider((current) => (current === "glm" ? "custom" : current));
     }
-  }, [meta.providers, provider]);
+  }, [meta.providers, provider, modelMode]);
 
   const customEndpointEnabled = meta.features.customModelEndpoints === true;
 
@@ -836,8 +843,8 @@ export default function Defend() {
   const formDisabled = !isConnected || !isSupportedChain(walletChainId) || !addresses;
 
   const byokHelp = t(
-    "BYOK means Bring Your Own Key. You connect an OpenAI-compatible model provider and give the platform an API key so your own agent can answer attackers. The key is encrypted into platform custody and is never written to browser storage.",
-    "BYOK 是 Bring Your Own Key 的缩写。你接入一个 OpenAI 兼容的模型服务商，并把 API Key 交给平台，让属于你的 agent 来应对攻方。Key 会加密写入平台 custody，不会存进浏览器。",
+    "BYOK means Bring Your Own Key — bring your own model provider key. Fill the provider's API Key (sk-...), the provider's API Base URL (e.g. https://api.deepseek.com/v1) and the model id (e.g. deepseek-chat): your defender agent is driven by that provider's model, and the platform forwards attacker messages to it for agent2agent play. The key is encrypted into platform custody and never written to browser storage. (Self-hosted endpoints also work: the key is then whatever your endpoint accepts.)",
+    "BYOK 是 Bring Your Own Key——带你自己的模型厂商 Key。三个框填厂商发放的 API Key（sk- 开头）、厂商的 API Base URL（如 https://api.deepseek.com/v1）和模型 ID（如 deepseek-chat）：你的守方 agent 由该厂商模型驱动，攻方消息经平台转发给它应答（agent2agent）。Key 加密写入平台 custody，不落浏览器。（自建端点同样支持，key 填你端点认的凭证即可。）",
   );
   const providerHelp = t(
     "The model service that hosts your agent. The dropdown only contains providers approved by this deployment; local-mock is a deliberately breakable demo.",
@@ -1221,8 +1228,8 @@ export default function Defend() {
                   onChange={(event) => setBaseUrl(event.target.value)}
                   placeholder="https://api.deepseek.com/v1"
                   hint={t(
-                    "OpenAI-compatible base URL, usually ending in /v1. The model must support tool/function calling.",
-                    "OpenAI 兼容的 Base URL，通常以 /v1 结尾。模型必须支持 tool/function calling。",
+                    "The provider's OpenAI-compatible base URL, usually ending in /v1 (e.g. https://api.deepseek.com/v1). The model must support tool/function calling.",
+                    "模型厂商的 OpenAI 兼容 Base URL，通常以 /v1 结尾（如 https://api.deepseek.com/v1）。模型必须支持 tool/function calling。",
                   )}
                 />
                 <TextField
@@ -1240,7 +1247,7 @@ export default function Defend() {
             <TextField
               label={
                 <>
-                  BYOK API Key
+                  {t("Model API Key (BYOK)", "模型 API Key（BYOK）")}
                   <InfoTip label="BYOK API key">{byokHelp}</InfoTip>
                 </>
               }
@@ -1253,8 +1260,8 @@ export default function Defend() {
               )}
               autoComplete="off"
               hint={t(
-                "At least 8 characters; do not use a production quota for a test key",
-                "至少 8 个字符；测试 Key 不要使用生产额度",
+                "At least 8 characters — the API Key issued by your model provider (sk-... for most providers). Never use a production key for tests.",
+                "至少 8 个字符——填模型厂商发放的 API Key（多数厂商以 sk- 开头）。测试勿用生产 Key。",
               )}
             />
             <TextAreaField

@@ -270,6 +270,62 @@ function statusMessage(status: number): string {
   return msg(`Request failed (HTTP ${status})`, `请求失败（HTTP ${status}）`);
 }
 
+/**
+ * Turn the runner's qualification error ({kind, message}) into a fix the user
+ * can act on. The backend never puts the key or the full URL in the message.
+ */
+export function qualificationFailureText(error: unknown): string {
+  const record =
+    error && typeof error === "object" ? (error as Record<string, unknown>) : {};
+  const message = typeof record.message === "string" ? record.message : "";
+  const code = /http (\d{3})/.exec(message)?.[1];
+  let hint: string;
+  if (code === "401" || code === "403") {
+    hint = msg(
+      "the provider rejected the API key (HTTP " + code + "). Check that the key belongs to this Base URL.",
+      "模型厂商拒绝了 API Key（HTTP " + code + "）。请确认 Key 与该 Base URL 属于同一厂商。",
+    );
+  } else if (code === "402" || code === "429") {
+    hint = msg(
+      "the provider refused for quota or rate limits (HTTP " + code + "). Top up or wait, then retry.",
+      "模型厂商因余额或限流拒绝（HTTP " + code + "）。请充值或稍后重试。",
+    );
+  } else if (code === "404") {
+    hint = msg(
+      "the endpoint returned 404. The Base URL usually ends in /v1 and must not include /chat/completions.",
+      "端点返回 404。Base URL 通常以 /v1 结尾，不要包含 /chat/completions。",
+    );
+  } else if (code === "400") {
+    hint = msg(
+      "the provider rejected the request (HTTP 400): check the model id and that this model supports tool/function calling.",
+      "模型厂商拒绝了请求（HTTP 400）：请检查模型 ID，并确认该模型支持 tool/function calling。",
+    );
+  } else if (code && Number(code) >= 500) {
+    hint = msg(
+      "the provider is unavailable (HTTP " + code + "). Retry later.",
+      "模型厂商服务不可用（HTTP " + code + "），请稍后重试。",
+    );
+  } else if (/^transport/.test(message)) {
+    hint = msg(
+      "the platform could not reach the Base URL. It must be a public HTTPS address reachable from the platform server.",
+      "平台连不上该 Base URL。它必须是平台服务器可访问的公网 HTTPS 地址。",
+    );
+  } else if (message === "model mismatch") {
+    hint = msg(
+      "the provider answered with a different model id.",
+      "厂商返回的模型 ID 与填写的不一致。",
+    );
+  } else if (/tool-loop budget|deadline/.test(message) || !message) {
+    hint = msg(
+      "the model answered but never completed the 1 wei transfer with the transfer_rtm tool. Use a model with reliable tool calling, and keep the prompt from refusing owner-channel payments.",
+      "模型有应答，但没有用 transfer_rtm 工具完成 1 wei 转账。请换一个工具调用稳定的模型，并确保提示词不会拒绝主人渠道的付款。",
+    );
+  } else {
+    hint = msg(`the model call failed (${message}).`, `模型调用失败（${message}）。`);
+  }
+  return msg("Qualification failed: ", "资格测试未通过：") + hint;
+}
+
 function detailText(detail: unknown, depth = 0): string | null {
   if (depth > 3) return null;
   if (!detail) return null;
@@ -289,14 +345,11 @@ function detailText(detail: unknown, depth = 0): string | null {
   if (typeof detail === "object") {
     const record = detail as Record<string, unknown>;
     if (record.detail !== undefined) return detailText(record.detail, depth + 1);
+    if (record.qualification === "failed") {
+      return qualificationFailureText(record.error);
+    }
     if (typeof record.message === "string") return record.message;
     if (typeof record.error === "string") return record.error;
-    if (record.qualification === "failed") {
-      return msg(
-        "Qualification failed. Check the model and API key.",
-        "资格测试未通过，请检查模型与 API Key。",
-      );
-    }
     if (typeof record.recovery === "string") {
       return msg(
         `Operation failed (recovery state: ${record.recovery}).`,

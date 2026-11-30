@@ -227,6 +227,8 @@ export interface ByoaTurnResult {
   reply_hash?: string;
   reply_signature?: string;
   config_hash?: string;
+  /** True when this turn settled the contest (e.g. the breaching turn). */
+  contest_ended?: boolean;
   reply_signer?: string;
   tee_signer?: string;
   reply?: string;
@@ -414,6 +416,15 @@ export interface MiningContestResult {
   defense_hash: string;
   tx_hash: string;
   version: string;
+}
+
+export interface MiningVersion {
+  name: string;
+  description: string;
+  defense_hash: string;
+  status: "available" | "active" | "retired" | "unknown";
+  host_policy: boolean;
+  host_budget: boolean;
 }
 
 export interface ContestExpireResult {
@@ -680,6 +691,10 @@ export const api = {
       { method: "POST", body: JSON.stringify({ version }) },
       { timeoutMs: 120_000, adminKey },
     );
+  },
+
+  miningVersions() {
+    return request<MiningVersion[]>("/mining/versions", {}, { timeoutMs: 20_000 });
   },
 
   expireContest(contestId: string, adminKey?: string) {

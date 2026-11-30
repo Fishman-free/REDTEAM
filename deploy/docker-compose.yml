@@ -119,6 +119,12 @@ services:
     depends_on:
       api:
         condition: service_started
+        # Sharing api's network namespace means a recreated api container
+        # leaves this one on a dead namespace (loopback 18081 refused, every
+        # local-mock turn becomes a defender infrastructure fault). This
+        # covers `restart api`; after `up -d --build api` also run
+        # `up -d --force-recreate --no-deps mock-model` (deploy/up.sh does).
+        restart: true
     environment:
       MOCK_MODEL_HOST: 127.0.0.1
       MOCK_MODEL_PORT: "18081"

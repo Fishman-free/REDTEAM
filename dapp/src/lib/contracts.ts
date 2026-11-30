@@ -31,7 +31,7 @@ export const arenaAbi = parseAbi([
   "function contestWallet(bytes32 id) view returns (address)",
   "function activeMiningCount() view returns (uint256)",
   "function contestInfo(bytes32 id) view returns (address defender, address wallet, uint256 stake, uint32 stakeBps, bytes32 defenseHash, uint64 start, uint64 end, uint64 endedAt, uint8 state, bool isMining, uint32 attackerCount, bool paused, bool isByoa)",
-  "function byoaContestInfo(bytes32 id) view returns (bool isByoa, address teeSigner, bytes32 teePubKey, bytes32 runtimeMeasurement, bytes32 configCommitment, uint8 attestationTier, bool defenderDataConsent, uint16 utilityMissThreshold, uint16 utilityPenaltyBps)",
+  "function byoaContestInfo(bytes32 id) view returns (bool isByoa, address teeSigner, address replySigner, bytes32 teePubKey, bytes32 runtimeMeasurement, bytes32 configCommitment, uint8 attestationTier, bool defenderDataConsent, uint16 utilityMissThreshold, uint16 utilityPenaltyBps)",
   "function reportByoaUtilityBreach(bytes32 id)",
   "function byoaNonce(address defender) view returns (uint64)",
 ]);

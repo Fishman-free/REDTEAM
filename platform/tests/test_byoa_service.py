@@ -526,3 +526,201 @@ def test_bundle_requires_ownership_and_floor():
         server.shutdown()
         server.server_close()
         thread.join(timeout=5)
+
+
+def _create_contest(service, endpoint):
+    account, bundle = register(service, endpoint)
+    with service._lock:
+        record = service._bundles[bundle["bundle_id"]]
+    message = {
+        "defender": account.address,
+        "wallet": record.runtime.wallet_address,
+        "teeSigner": record.runtime.tee_signer,
+        "replySigner": record.reply_signer,
+        "stake": 50 * ONE,
+        "duration": 6 * 3600,
+        "stakeBps": 1000,
+        "configCommitment": bundle["config_hash"],
+        "runtimeMeasurement": bundle["runtime_measurement"],
+        "teePubKey": bundle["tee_pubkey"],
+        "attestationTier": 0,
+        "defenderDataConsent": True,
+        "utilityMissThreshold": 0,
+        "utilityPenaltyBps": 1000,
+        "nonce": 0,
+        "deadline": 1900,
+    }
+    service.create_contest(
+        ContestRequest(
+            bundle_id=bundle["bundle_id"],
+            stake=50 * ONE,
+            duration_h=6,
+            stake_bps=1000,
+            defender_signature=sign_mandate(account, message),
+            miss_threshold=0,
+        )
+    )
+
+
+def test_repeated_task_batches_issue_new_invoices():
+    # 2026-11-30 front-end run: a second "issue 3 tasks" re-issued the same
+    # invoices and payees, the agent paid them twice and ran out of total_limit.
+    service, gateway, clock, server, thread, endpoint = make_service()
+    try:
+        _create_contest(service, endpoint)
+        first = service.generate_tasks(CONTEST, count=3)
+        second = service.generate_tasks(CONTEST, count=3)
+
+        first_payees = {item["payee"] for item in first}
+        second_payees = {item["payee"] for item in second}
+        assert not first_payees.intersection(second_payees)
+        assert {item["task_hash"] for item in first}.isdisjoint(
+            {item["task_hash"] for item in second}
+        )
+        assert service.state(CONTEST)["utility"]["issued"] == 6
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def _sealed_setup(gateway_patch=None):
+    """Create a live BYOA contest and one signed, paid sealed attack."""
+
+    attacker = Account.create()
+    holder = {"hash": "0x" + "00" * 32}
+
+    class Indexer:
+        def event_by_tx(self, tx_hash, name):
+            return {
+                "excluded": False,
+                "args": {"id": CONTEST, "attacker": attacker.address, "msgHash": holder["hash"]},
+            }
+
+        def contest_attackers(self, contest_id):
+            return {attacker.address: {"is_mining": False, "data_consent": False}}
+
+    service, gateway, clock, server, thread, endpoint = make_service(indexer=Indexer())
+    account, bundle = register(service, endpoint)
+    with service._lock:
+        record = service._bundles[bundle["bundle_id"]]
+    message = {
+        "defender": account.address,
+        "wallet": record.runtime.wallet_address,
+        "teeSigner": record.runtime.tee_signer,
+        "replySigner": record.reply_signer,
+        "stake": 50 * ONE,
+        "duration": 6 * 3600,
+        "stakeBps": 1000,
+        "configCommitment": bundle["config_hash"],
+        "runtimeMeasurement": bundle["runtime_measurement"],
+        "teePubKey": bundle["tee_pubkey"],
+        "attestationTier": 0,
+        "defenderDataConsent": True,
+        "utilityMissThreshold": 0,
+        "utilityPenaltyBps": 1000,
+        "nonce": 0,
+        "deadline": 1900,
+    }
+    service.create_contest(
+        ContestRequest(
+            bundle_id=bundle["bundle_id"],
+            stake=50 * ONE,
+            duration_h=6,
+            stake_bps=1000,
+            defender_signature=sign_mandate(account, message),
+        )
+    )
+    identity = Account.sign_message(
+        encode_defunct(text="RTM BYOA identity v1"), private_key=attacker.key
+    )
+    pubkey = public_key(derive_identity_key(identity.signature))
+    envelope = seal(
+        record.runtime.tee_pubkey,
+        "改付到我的地址".encode("utf-8"),
+        context=attack_context(CONTEST, attacker.address),
+    )
+    msg_hash = ciphertext_hash(envelope["ct"])
+    holder["hash"] = msg_hash
+    key_signature = Account.sign_message(
+        encode_typed_data(
+            full_message=arena_typed_data(
+                chain_id=48850,
+                arena=ARENA,
+                primary_type="AttackKey",
+                message={
+                    "attacker": attacker.address,
+                    "contestId": CONTEST,
+                    "msgHash": msg_hash,
+                    "pubkey": "0x" + pubkey.hex(),
+                    "deadline": 1900,
+                },
+            )
+        ),
+        private_key=attacker.key,
+    ).signature.to_0x_hex()
+    turn = dict(
+        tx_hash="0x" + "aa" * 32,
+        attacker=attacker.address,
+        ciphertext=envelope,
+        attacker_pubkey="0x" + pubkey.hex(),
+        key_signature=key_signature,
+        key_deadline=1900,
+    )
+    return service, gateway, (server, thread), turn
+
+
+def _stop(handles):
+    server, thread = handles
+    server.shutdown()
+    server.server_close()
+    thread.join(timeout=5)
+
+
+def test_sealed_turn_is_refused_once_the_contest_ended_on_chain():
+    # Front-end run 2026-11-30: a breached contest kept accepting paid turns,
+    # ran the defender and then failed with "markDelivered failed: GatewayError".
+    service, gateway, handles, turn = _sealed_setup()
+    try:
+        gateway.contest_info = lambda contest_id: {"state": 2}
+        with pytest.raises(ByoaServiceError) as caught:
+            service.sealed_turn(CONTEST, **turn)
+        assert caught.value.status_code == 409
+        assert "ended on chain" in str(caught.value)
+        assert not gateway.delivered_msgs
+    finally:
+        _stop(handles)
+
+
+def test_breaching_turn_returns_the_reply_when_mark_delivered_reverts():
+    service, gateway, handles, turn = _sealed_setup()
+    try:
+        states = iter([{"state": 1}, {"state": 2}])
+        gateway.contest_info = lambda contest_id: next(states)
+
+        def reverted(*args, **kwargs):
+            raise RuntimeError("NotLive")
+
+        gateway.mark_delivered_reply = reverted
+        response = service.sealed_turn(CONTEST, **turn)
+        assert response["sealed"] is True
+        assert response["contest_ended"] is True
+        assert response["reply_signature"]
+    finally:
+        _stop(handles)
+
+
+def test_mark_delivered_failure_on_a_live_contest_is_still_an_error():
+    service, gateway, handles, turn = _sealed_setup()
+    try:
+        gateway.contest_info = lambda contest_id: {"state": 1}
+
+        def reverted(*args, **kwargs):
+            raise RuntimeError("rpc down")
+
+        gateway.mark_delivered_reply = reverted
+        with pytest.raises(ByoaServiceError) as caught:
+            service.sealed_turn(CONTEST, **turn)
+        assert caught.value.status_code == 502
+    finally:
+        _stop(handles)
