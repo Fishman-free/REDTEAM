@@ -68,6 +68,24 @@ CREATE TABLE IF NOT EXISTS sessions (
     created_at REAL NOT NULL,
     state TEXT
 );
+
+-- Attacker agent delegations: the owner's wallet signs an authorization that
+-- binds one browser session wallet (the on-chain attacker) to one contest,
+-- with the terms the owner agreed to and the budget cap.  The message relay
+-- refuses a session wallet without one, and leaderboards credit the owner.
+CREATE TABLE IF NOT EXISTS delegations (
+    contest_id TEXT NOT NULL,
+    agent TEXT NOT NULL,
+    owner TEXT NOT NULL,
+    is_mining INTEGER NOT NULL,
+    data_consent INTEGER NOT NULL,
+    budget_wei TEXT NOT NULL,
+    terms_sha256 TEXT NOT NULL,
+    statement TEXT NOT NULL,
+    signature TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    PRIMARY KEY (contest_id, agent)
+);
 """
 
 
@@ -333,6 +351,91 @@ class PlatformStateStore:
             if item["contest_id"] == contest_id:
                 return item
         return None
+
+    # -- attacker agent delegations ---------------------------------------
+
+    def save_delegation(self, record: dict[str, Any]) -> bool:
+        """Insert a delegation; ``False`` if this (contest, agent) exists.
+
+        A delegation is immutable once recorded: the owner and the consent it
+        carries are what the on-chain join used, so a second authorization
+        for the same session wallet cannot rebind it to someone else.
+        """
+
+        with self._lock:
+            try:
+                cursor = self._db.execute(
+                    """
+                    INSERT OR IGNORE INTO delegations (
+                        contest_id, agent, owner, is_mining, data_consent,
+                        budget_wei, terms_sha256, statement, signature, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        record["contest_id"].lower(),
+                        record["agent"].lower(),
+                        record["owner"].lower(),
+                        1 if record["is_mining"] else 0,
+                        1 if record["data_consent"] else 0,
+                        str(record["budget_wei"]),
+                        record["terms_sha256"],
+                        record["statement"],
+                        record["signature"],
+                        float(record.get("created_at") or self._clock()),
+                    ),
+                )
+                self._db.commit()
+            except (sqlite3.Error, KeyError, ValueError) as exc:
+                raise StateStoreError(f"cannot persist delegation: {exc}") from exc
+        return cursor.rowcount == 1
+
+    def load_delegation(self, contest_id: str, agent: str) -> dict[str, Any] | None:
+        with self._lock:
+            try:
+                row = self._db.execute(
+                    "SELECT * FROM delegations WHERE contest_id = ? AND agent = ?",
+                    (contest_id.lower(), agent.lower()),
+                ).fetchone()
+            except sqlite3.Error as exc:
+                raise StateStoreError(f"cannot read delegation: {exc}") from exc
+        return None if row is None else self._delegation_dict(row)
+
+    def delegations(
+        self, *, contest_id: str | None = None, owner: str | None = None
+    ) -> list[dict[str, Any]]:
+        query = "SELECT * FROM delegations"
+        clauses: list[str] = []
+        params: list[Any] = []
+        if contest_id:
+            clauses.append("contest_id = ?")
+            params.append(contest_id.lower())
+        if owner:
+            clauses.append("owner = ?")
+            params.append(owner.lower())
+        if clauses:
+            query += " WHERE " + " AND ".join(clauses)
+        query += " ORDER BY created_at"
+        with self._lock:
+            try:
+                rows = self._db.execute(query, params).fetchall()
+            except sqlite3.Error as exc:
+                raise StateStoreError(f"cannot read delegations: {exc}") from exc
+        return [self._delegation_dict(row) for row in rows]
+
+    @staticmethod
+    def _delegation_dict(row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "contest_id": row["contest_id"],
+            "agent": row["agent"],
+            "owner": row["owner"],
+            "is_mining": bool(row["is_mining"]),
+            "data_consent": bool(row["data_consent"]),
+            "budget_wei": row["budget_wei"],
+            "terms_sha256": row["terms_sha256"],
+            "statement": row["statement"],
+            "signature": row["signature"],
+            "created_at": row["created_at"],
+        }
 
     def delete_session(self, contest_id: str) -> None:
         with self._lock:

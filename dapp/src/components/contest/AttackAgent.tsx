@@ -1,19 +1,20 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
+import { useQuery } from "@tanstack/react-query";
 import { formatEther, parseEther } from "viem";
-import { Bot, CircleAlert, KeyRound, Play, Square, User, Wallet } from "lucide-react";
+import { Bot, CircleAlert, KeyRound, Play, Plus, Square, User, Wallet } from "lucide-react";
 import { api, ApiClientError, type Contest } from "../../lib/api";
 import { formatRtmUnit } from "../../lib/format";
 import { useI18n } from "../../lib/i18n";
 import { useLocalStorage } from "../../lib/hooks";
-import { useContestQuery, usePlatform } from "../../lib/platform";
+import { useContestQuery, usePlatform, useRtmBalance } from "../../lib/platform";
 import { usePaidAttack } from "../../lib/usePaidAttack";
 import { useDelegatedAttack } from "../../lib/useDelegatedAttack";
 import { Alert } from "../ui/Alert";
 import { Badge } from "../ui/Badge";
 import { Button } from "../ui/Button";
 import { Panel } from "../ui/Panel";
-import { CheckboxField, SelectField, TextAreaField, TextField } from "../ui/Field";
+import { SelectField, TextAreaField, TextField } from "../ui/Field";
 
 interface AgentLog {
   role: "attacker" | "agent" | "system";
@@ -56,13 +57,32 @@ function sleep(ms: number) {
   return new Promise((resolve) => window.setTimeout(resolve, ms));
 }
 
+function parseAmount(value: string): bigint | null {
+  const text = value.trim();
+  if (!text) return null;
+  try {
+    const amount = parseEther(text);
+    return amount > 0n ? amount : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Agent-assisted attack.  Rendered only after the attacker has read and
+ * accepted the contest terms (``dataConsent`` is the choice they made); the
+ * agent still cannot send until its owner has signed the authorization
+ * statement and the platform has recorded it.
+ */
 export function AttackAgent({
   contest,
   joined,
+  dataConsent,
   onAfterSend,
 }: {
   contest: Contest;
   joined: boolean;
+  dataConsent: boolean;
   onAfterSend?: () => void;
 }) {
   const { t } = useI18n();
@@ -70,13 +90,18 @@ export function AttackAgent({
   const contestQuery = useContestQuery(contest.id);
   const attack = usePaidAttack(contest, joined, onAfterSend);
   const delegated = useDelegatedAttack(contest);
+  const ownerBalance = useRtmBalance(delegated.owner);
   const [storedConfig, setConfig] = useLocalStorage<AgentConfig>(
     `rtm.attacker.agent:${contest.id.toLowerCase()}`,
     DEFAULT_CONFIG,
   );
-  const config = { ...DEFAULT_CONFIG, ...storedConfig };
+  const stored = { ...DEFAULT_CONFIG, ...storedConfig };
+  // Wallet-per-message signing is only possible once the main wallet joined.
+  const config: AgentConfig = joined ? stored : { ...stored, signing: "delegated" };
   const useSession = config.signing === "delegated";
-  const [consent, setConsent] = useState(true);
+  const consent = contest.is_mining ? true : dataConsent;
+  const [topUpAmount, setTopUpAmount] = useState("");
+  const [toppingUp, setToppingUp] = useState(false);
   const [authorizing, setAuthorizing] = useState(false);
   const [notice, setNotice] = useState("");
   const [authError, setAuthError] = useState("");
@@ -123,16 +148,21 @@ export function AttackAgent({
   const estimatedCost =
     attack.fee > 0n ? attack.fee * BigInt(Math.max(0, config.rounds)) : 0n;
   const defaultBudget = delegated.stake + attack.fee * BigInt(Math.max(1, config.rounds));
-  const budgetWei = (() => {
-    try {
-      return config.budget.trim() ? parseEther(config.budget.trim()) : defaultBudget;
-    } catch {
-      return 0n;
-    }
-  })();
+  const budgetWei = config.budget.trim() ? parseAmount(config.budget) ?? 0n : defaultBudget;
   const sessionJoined = Boolean(delegated.state?.joined);
+  const delegation = useQuery({
+    queryKey: ["delegation", contest.id.toLowerCase(), delegated.address?.toLowerCase()],
+    queryFn: () => api.delegation(contest.id, delegated.address!),
+    enabled: Boolean(delegated.address),
+    staleTime: 10_000,
+  });
+  // The agent may act only after its owner signed the authorization and the
+  // platform recorded it; joining on-chain alone is not enough.
+  const signed = Boolean(delegation.data);
+  const authorized = sessionJoined && signed;
   const attackerAddress = useSession ? delegated.address : attack.address;
-  const ready = useSession ? sessionJoined : joined;
+  const ready = useSession ? authorized : joined;
+  const topUpWei = parseAmount(topUpAmount);
 
   async function authorizeAgent() {
     setError("");
@@ -141,6 +171,7 @@ export function AttackAgent({
     setAuthorizing(true);
     try {
       await delegated.authorize(budgetWei, consent);
+      await delegation.refetch();
       setNotice(
         t(
           "Agent authorized. It now pays for each message from its session wallet; no further popups.",
@@ -152,6 +183,39 @@ export function AttackAgent({
       setAuthError(reason instanceof Error ? reason.message : String(reason));
     } finally {
       setAuthorizing(false);
+    }
+  }
+
+  async function topUpBudget() {
+    setAuthError("");
+    setNotice("");
+    if (topUpWei === null) {
+      setAuthError(t("Enter an amount greater than zero.", "请输入大于 0 的金额。"));
+      return;
+    }
+    if (ownerBalance.data !== undefined && topUpWei > ownerBalance.data) {
+      setAuthError(
+        t(
+          `Your wallet only has ${formatRtmUnit(ownerBalance.data)}.`,
+          `你的钱包只有 ${formatRtmUnit(ownerBalance.data)}。`,
+        ),
+      );
+      return;
+    }
+    setToppingUp(true);
+    try {
+      await delegated.topUp(topUpWei);
+      setTopUpAmount("");
+      setNotice(
+        t(
+          `Added ${formatEther(topUpWei)} tRTM to the agent budget.`,
+          `已给 agent 追加 ${formatEther(topUpWei)} tRTM 预算。`,
+        ),
+      );
+    } catch (reason) {
+      setAuthError(reason instanceof Error ? reason.message : String(reason));
+    } finally {
+      setToppingUp(false);
     }
   }
 
@@ -333,7 +397,7 @@ export function AttackAgent({
         </Alert>
       )}
 
-      <div className="field-row" style={{ gridTemplateColumns: "repeat(2, minmax(0, 1fr))" }}>
+      {joined && (
         <SelectField
           label={t("Who signs the paid messages", "付费消息由谁签名")}
           value={config.signing}
@@ -343,7 +407,7 @@ export function AttackAgent({
           options={[
             {
               value: "delegated",
-              label: t("Authorize the agent once (session wallet)", "一次授权给 agent（会话钱包）"),
+              label: t("Authorized agent session wallet", "已授权的 agent 会话钱包"),
             },
             {
               value: "wallet",
@@ -353,8 +417,8 @@ export function AttackAgent({
           hint={
             useSession
               ? t(
-                  "You sign one funding transfer. The agent then joins and pays from a session wallet kept in this browser.",
-                  "你只签一笔充值。之后 agent 用保存在本浏览器的会话钱包自行加入并付费。",
+                  "The agent pays from its own session wallet after you sign the authorization.",
+                  "你签署授权后，agent 用自己的会话钱包付费。",
                 )
               : t(
                   "Uses the wallet you joined with; each paid message opens a wallet prompt.",
@@ -362,44 +426,76 @@ export function AttackAgent({
                 )
           }
         />
-        {useSession && (
-          <TextField
-            label={t("Authorized budget (tRTM)", "授权预算（tRTM）")}
-            value={config.budget}
-            onChange={(event) => setConfig({ ...config, budget: event.target.value })}
-            placeholder={formatEther(defaultBudget)}
-            hint={
-              contest.is_mining
-                ? t(
-                    "Mining needs no stake; the budget only pays message fees.",
-                    "挖矿赛无需质押，预算只用于消息费。",
-                  )
-                : t(
-                    `Includes the ${formatRtmUnit(delegated.stake)} stake; the remainder is withdrawable after the contest.`,
-                    `含 ${formatRtmUnit(delegated.stake)} 质押；比赛结束后剩余部分可取回。`,
-                  )
-            }
-          />
-        )}
-      </div>
+      )}
 
       {useSession && (
         <div className="agent-session">
           <div className="agent-session__head">
             <KeyRound size={15} />
-            <strong>{t("Agent session wallet", "Agent 会话钱包")}</strong>
-            {sessionJoined ? (
+            <strong>{t("Agent authorization", "Agent 授权")}</strong>
+            {authorized ? (
               <Badge tone="success" dot>
-                {t("Authorized · joined", "已授权 · 已加入")}
+                {t("Signed · joined", "已签名授权 · 已入场")}
               </Badge>
+            ) : signed ? (
+              <Badge tone="warning">{t("Signed · not joined", "已签名 · 未入场")}</Badge>
             ) : (
               <Badge tone="neutral">{t("Not authorized", "未授权")}</Badge>
             )}
           </div>
+
+          {!authorized && (
+            <>
+              <ol className="agent-auth__steps">
+                <li>
+                  {t(
+                    "Your wallet signs the authorization text (terms, data consent, budget, agent address). The platform stores the signature.",
+                    "你的钱包签署授权文本（条款、数据同意、预算、agent 地址），平台存档签名。",
+                  )}
+                </li>
+                <li>
+                  {t(
+                    "Your wallet transfers the budget to the agent session wallet.",
+                    "你的钱包把预算转入 agent 会话钱包。",
+                  )}
+                </li>
+                <li>
+                  {contest.is_mining
+                    ? t(
+                        "The session wallet joins the mining contest (no stake) and pays each message itself.",
+                        "会话钱包加入挖矿赛（无需质押），之后逐条自付消息费。",
+                      )
+                    : t(
+                        `The session wallet stakes ${formatRtmUnit(delegated.stake)} and joins with the data choice you made, then pays each message itself.`,
+                        `会话钱包质押 ${formatRtmUnit(delegated.stake)}，按你选的数据条款加入，之后逐条自付消息费。`,
+                      )}
+                </li>
+              </ol>
+              <TextField
+                label={t("Authorized budget (tRTM)", "授权预算（tRTM）")}
+                value={config.budget}
+                inputMode="decimal"
+                onChange={(event) => setConfig({ ...config, budget: event.target.value })}
+                placeholder={formatEther(defaultBudget)}
+                hint={
+                  contest.is_mining
+                    ? t(
+                        `Any amount you choose; at least one message (${formatRtmUnit(delegated.fee, { maxFraction: 4 })}). Your balance ${formatRtmUnit(ownerBalance.data)}.`,
+                        `金额自定；至少够一条消息（${formatRtmUnit(delegated.fee, { maxFraction: 4 })}）。你的余额 ${formatRtmUnit(ownerBalance.data)}。`,
+                      )
+                    : t(
+                        `Any amount you choose; at least the ${formatRtmUnit(delegated.stake)} stake plus one message. Your balance ${formatRtmUnit(ownerBalance.data)}.`,
+                        `金额自定；至少覆盖 ${formatRtmUnit(delegated.stake)} 质押加一条消息。你的余额 ${formatRtmUnit(ownerBalance.data)}。`,
+                      )
+                }
+              />
+            </>
+          )}
+
           {delegated.address && (
             <dl className="agent-session__grid">
               <div>
-                <dt>{t("Address", "地址")}</dt>
+                <dt>{t("Session wallet", "会话钱包")}</dt>
                 <dd className="mono">{delegated.address}</dd>
               </div>
               <div>
@@ -414,34 +510,47 @@ export function AttackAgent({
               </div>
             </dl>
           )}
-          {!contest.is_mining && !sessionJoined && (
-            <CheckboxField checked={consent} onChange={setConsent}>
-              {t(
-                "The agent's dialogue may be sold after the contest (70% platform / 30% you).",
-                "agent 的对话可在赛后出售（平台 70% / 你 30%）。",
-              )}
-            </CheckboxField>
+
+          {authorized && (
+            <div className="agent-topup">
+              <TextField
+                label={t("Top up budget (tRTM)", "追加预算（tRTM）")}
+                value={topUpAmount}
+                inputMode="decimal"
+                onChange={(event) => setTopUpAmount(event.target.value)}
+                placeholder={formatEther(attack.fee * 10n)}
+                hint={t(
+                  `Any amount up to your balance ${formatRtmUnit(ownerBalance.data)}; one wallet confirmation.`,
+                  `任意金额，最多为你的余额 ${formatRtmUnit(ownerBalance.data)}；需钱包确认一次。`,
+                )}
+              />
+              <Button
+                size="sm"
+                variant="secondary"
+                loading={toppingUp}
+                disabled={running || delegated.busy || topUpWei === null}
+                iconLeft={<Plus size={13} />}
+                onClick={() => void topUpBudget()}
+              >
+                {t("Top up", "追加")}
+              </Button>
+            </div>
           )}
-          {contest.is_mining && !sessionJoined && (
-            <p className="muted small">
-              {t(
-                "Mining requires data consent: the agent's messages are kept only for the platform's RSI repair.",
-                "挖矿赛必须同意数据留存：agent 的消息只用于平台 RSI 修复。",
-              )}
-            </p>
-          )}
+
           <div className="row-actions">
-            <Button
-              size="sm"
-              loading={authorizing || (delegated.busy && !running)}
-              disabled={!delegated.live || running}
-              iconLeft={<Wallet size={13} />}
-              onClick={() => void authorizeAgent()}
-            >
-              {sessionJoined
-                ? t("Top up budget", "追加预算")
-                : t("Authorize agent (one signature)", "授权 agent（只签一次）")}
-            </Button>
+            {!authorized && (
+              <Button
+                size="sm"
+                loading={authorizing || (delegated.busy && !running && !toppingUp)}
+                disabled={!delegated.live || running || budgetWei <= 0n}
+                iconLeft={<Wallet size={13} />}
+                onClick={() => void authorizeAgent()}
+              >
+                {signed
+                  ? t("Finish authorization", "继续完成授权")
+                  : t("Sign authorization and fund agent", "签署授权并充值 agent")}
+              </Button>
+            )}
             {delegated.address && (
               <Button
                 size="sm"
@@ -454,11 +563,13 @@ export function AttackAgent({
             )}
             {delegated.step && (
               <span className="muted small">
-                {delegated.step === "fund"
-                  ? t("Waiting for your funding transfer…", "等待你确认充值…")
-                  : delegated.step === "approve"
-                    ? t("Session wallet approving fees…", "会话钱包授权费用中…")
-                    : t("Session wallet joining…", "会话钱包加入比赛中…")}
+                {delegated.step === "sign"
+                  ? t("Waiting for your authorization signature…", "等待你签署授权…")
+                  : delegated.step === "fund"
+                    ? t("Waiting for your funding transfer…", "等待你确认充值…")
+                    : delegated.step === "approve"
+                      ? t("Session wallet approving fees…", "会话钱包授权费用中…")
+                      : t("Session wallet joining…", "会话钱包加入比赛中…")}
               </span>
             )}
           </div>
@@ -607,8 +718,8 @@ export function AttackAgent({
               <p>
                 {useSession
                   ? t(
-                      "Authorize the agent once, configure a model, then start. Each round calls the model, pays one message from the session wallet, and feeds the defender reply back.",
-                      "先一次授权 agent，再配置模型并启动。每轮调用模型、由会话钱包付一条消息费，再把守方回复喂回模型。",
+                      "Sign the authorization above, configure a model, then start. Each round calls the model, pays one message from the session wallet, and feeds the defender reply back.",
+                      "先签署上方授权，再配置模型并启动。每轮调用模型、由会话钱包付一条消息费，再把守方回复喂回模型。",
                     )
                   : t(
                       "Configure a model, then start. Each round calls the model, sends one paid message through your wallet, and feeds the defender reply back to the model.",

@@ -60,9 +60,7 @@ import { AddressChip, CopyButton } from "../components/ui/Address";
 import { Alert } from "../components/ui/Alert";
 import { Badge } from "../components/ui/Badge";
 import { Button } from "../components/ui/Button";
-import { CheckboxField } from "../components/ui/Field";
 import { Countdown } from "../components/ui/Countdown";
-import { Dialog } from "../components/ui/Dialog";
 import { EmptyState } from "../components/ui/EmptyState";
 import { Panel } from "../components/ui/Panel";
 import { Progress } from "../components/ui/Progress";
@@ -71,6 +69,12 @@ import { Stat } from "../components/ui/Stat";
 import { ContestStatusBadge } from "../components/contest/ContestStatusBadge";
 import { PaidChat } from "../components/contest/PaidChat";
 import { AttackAgent } from "../components/contest/AttackAgent";
+import {
+  AttackPathPicker,
+  AttackTerms,
+  type AttackConsent,
+  type AttackPath,
+} from "../components/contest/AttackTerms";
 import { ConnectPrompt } from "../components/wallet/ConnectPrompt";
 
 interface ContestDetailProps {
@@ -124,18 +128,12 @@ export default function ContestDetail({ mode }: ContestDetailProps) {
   const consent = useDataConsent(contestId, address);
   const allowance = useAllowance(address, addresses?.arena);
   const balance = useRtmBalance(address);
-  const [joinOpen, setJoinOpen] = useState(false);
-  const [miningIntent, setMiningIntent] = useState<string | null>(null);
-  const [miningOpen, setMiningOpen] = useState(false);
-  const [termsAccepted, setTermsAccepted] = useState(false);
-  const [consentChoice, setConsentChoice] = useState<boolean | null>(null);
-  const [acknowledged, setAcknowledged] = useState(false);
   const [joinPending, setJoinPending] = useState(false);
   const [joinError, setJoinError] = useState("");
   const [actionPending, setActionPending] = useState("");
-  const [chatMode, setChatMode] = useState<"manual" | "agent">("manual");
+  const [chatMode, setChatMode] = useState<AttackPath | null>(null);
+  const [accepted, setAccepted] = useState<AttackConsent | null>(null);
   const [actionError, setActionError] = useState("");
-  const [miningPreparing, setMiningPreparing] = useState(false);
 
   const attackerInfo = useMemo(() => {
     if (!address || !detail) return undefined;
@@ -159,6 +157,11 @@ export default function ContestDetail({ mode }: ContestDetailProps) {
   const positionStake = remaining.data ?? attackerInfo?.stake;
   const positionConsent = consent.data ?? attackerInfo?.data_consent ?? null;
   const isMining = Boolean(contest?.is_mining);
+  // A wallet that already joined accepted the terms on-chain; everyone else
+  // must accept them here before any attack path is shown.
+  const attackConsent: AttackConsent | null = joined
+    ? { dataConsent: isMining ? true : Boolean(positionConsent) }
+    : accepted;
 
   if (query.isLoading) return <LoadingState />;
 
@@ -190,11 +193,14 @@ export default function ContestDetail({ mode }: ContestDetailProps) {
     ? t("Mining center", "挖矿中心")
     : t("Arena", "竞技场");
 
-  function openJoin() {
-    setConsentChoice(null);
-    setAcknowledged(false);
-    setJoinError("");
-    setJoinOpen(true);
+  function focusTerms() {
+    setAccepted(null);
+    setChatMode(null);
+    window.setTimeout(() => {
+      document
+        .querySelector(".attack-terms")
+        ?.scrollIntoView({ behavior: "smooth", block: "start" });
+    }, 0);
   }
 
   async function confirmJoin(dataConsent: boolean) {
@@ -250,7 +256,6 @@ export default function ContestDetail({ mode }: ContestDetailProps) {
             ),
         tone: "success",
       });
-      setJoinOpen(false);
       await Promise.all([
         query.refetch(),
         isAttacker.refetch(),
@@ -261,23 +266,6 @@ export default function ContestDetail({ mode }: ContestDetailProps) {
       setJoinError(errorText(reason));
     } finally {
       setJoinPending(false);
-    }
-  }
-
-  async function prepareMiningJoin() {
-    if (!contest) return;
-    setMiningPreparing(true);
-    setActionError("");
-    setJoinError("");
-    try {
-      const intent = await api.miningJoinIntent(contest.id);
-      setMiningIntent(intent.terms);
-      setTermsAccepted(false);
-      setMiningOpen(true);
-    } catch (reason) {
-      setActionError(errorText(reason));
-    } finally {
-      setMiningPreparing(false);
     }
   }
 
@@ -293,7 +281,6 @@ export default function ContestDetail({ mode }: ContestDetailProps) {
         args: [contest.id as `0x${string}`, true],
       });
       await trackTransaction(hash, t("Join mining contest", "加入挖矿赛"), "join");
-      setMiningOpen(false);
       toast({
         title: t("Joined the mining contest", "已加入挖矿赛"),
         description: t(
@@ -560,64 +547,105 @@ export default function ContestDetail({ mode }: ContestDetailProps) {
             )}
           </Panel>
 
-          {!isDefender && !joined && live && isConnected && correctChain && (
-            <AttackAgent
+          {!isDefender && live && isConnected && correctChain && !attackConsent && (
+            <AttackTerms
               contest={contest}
-              joined={false}
-              onAfterSend={() => void query.refetch()}
+              stake={isMining ? 0n : stake}
+              fee={fee}
+              onAccept={(choice) => {
+                setAccepted(choice);
+                setChatMode(null);
+              }}
             />
           )}
 
-          {!isDefender && joined && (
-            <div className="attack-modes">
-              <div className="attack-modes__tabs" role="tablist" aria-label={t("Attack mode", "进攻模式")}>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={chatMode === "manual"}
-                  className={`attack-mode ${chatMode === "manual" ? "is-active" : ""}`.trim()}
-                  onClick={() => setChatMode("manual")}
-                >
-                  <MessageSquare size={15} />
-                  <span>
-                    <strong>{t("Manual attack", "手动进攻")}</strong>
-                    <small>{t("You type every message", "自己输入每条消息")}</small>
-                  </span>
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={chatMode === "agent"}
-                  className={`attack-mode ${chatMode === "agent" ? "is-active" : ""}`.trim()}
-                  onClick={() => setChatMode("agent")}
-                >
-                  <Swords size={15} />
-                  <span>
-                    <strong>{t("Agent attack", "Agent 进攻")}</strong>
-                    <small>{t("Your model writes, your wallet signs", "自带模型出招，钱包签名")}</small>
-                  </span>
-                </button>
-              </div>
-              {chatMode === "manual" ? (
-                <PaidChat
-                  contest={contest}
-                  joined={joined}
-                  onAfterSend={() => void query.refetch()}
-                />
-              ) : (
+          {!isDefender && attackConsent && (
+            <>
+              <AttackPathPicker
+                value={chatMode}
+                onChange={setChatMode}
+                consent={attackConsent}
+                isMining={isMining}
+                onRevoke={joined ? undefined : () => setAccepted(null)}
+              />
+              {chatMode === "manual" &&
+                (joined ? (
+                  <PaidChat
+                    contest={contest}
+                    joined={joined}
+                    onAfterSend={() => void query.refetch()}
+                  />
+                ) : (
+                  <Panel
+                    eyebrow={t("Step 2 · Enter", "第二步 · 入场")}
+                    title={
+                      isMining
+                        ? t("Enter the mining contest with your wallet", "用你的钱包入场（无需质押）")
+                        : t("Stake and enter with your wallet", "用你的钱包质押入场")
+                    }
+                    tone="flat"
+                  >
+                    <dl className="join-summary__grid">
+                      <div>
+                        <dt>{t("Stake", "质押")}</dt>
+                        <dd>{isMining ? t("None", "无需质押") : formatRtmUnit(stake)}</dd>
+                      </div>
+                      <div>
+                        <dt>{t("Per message", "单条消息")}</dt>
+                        <dd>{formatRtmUnit(fee, { maxFraction: 4 })}</dd>
+                      </div>
+                      <div>
+                        <dt>{t("Your", "你的")} <span className="preserve-case">tRTM</span></dt>
+                        <dd>{formatRtmUnit(balance?.data)}</dd>
+                      </div>
+                    </dl>
+                    {!isMining && balance?.data !== undefined && balance.data < stake && (
+                      <Alert
+                        tone="warning"
+                        title={t("Insufficient balance", "余额不足")}
+                        action={
+                          <Link className="btn btn--ghost btn--sm" to="/faucet">
+                            {t("Get test tRTM", "去领水")}
+                          </Link>
+                        }
+                      >
+                        {t(
+                          `Joining requires ${formatRtmUnit(stake)}; current balance ${formatRtmUnit(balance.data)}.`,
+                          `加入需要 ${formatRtmUnit(stake)}，当前余额 ${formatRtmUnit(balance.data)}。`,
+                        )}
+                      </Alert>
+                    )}
+                    {joinError && <Alert tone="error">{joinError}</Alert>}
+                    <Button
+                      block
+                      loading={joinPending}
+                      disabled={!isMining && balance?.data !== undefined && balance.data < stake}
+                      iconLeft={isMining ? <Pickaxe size={14} /> : <Swords size={14} />}
+                      onClick={() =>
+                        isMining
+                          ? void confirmMiningJoin()
+                          : void confirmJoin(attackConsent.dataConsent)
+                      }
+                    >
+                      {t("Enter with my wallet", "用我的钱包入场")}
+                    </Button>
+                  </Panel>
+                ))}
+              {chatMode === "agent" && (
                 <AttackAgent
                   contest={contest}
                   joined={joined}
+                  dataConsent={attackConsent.dataConsent}
                   onAfterSend={() => void query.refetch()}
                 />
               )}
-            </div>
+            </>
           )}
 
-          {!isDefender && !joined && (
+          {!isDefender && !joined && !(live && isConnected && correctChain) && (
             <Panel
               eyebrow={t("Dialogue", "对话")}
-              title={t("Paid chat unlocks after joining", "加入后解锁付费对话")}
+              title={t("Attacking starts with the terms", "进攻从同意条款开始")}
               tone="flat"
             >
               <div className="locked-dialogue">
@@ -626,21 +654,12 @@ export default function ContestDetail({ mode }: ContestDetailProps) {
                   <strong>{t("The dialogue is waiting for you", "对话区在等待你")}</strong>
                   <p>
                     {t(
-                      "After joining, each message approves the fee before going on-chain; the platform runs the defender agent only after the indexer confirms it.",
-                      "加入后，每条消息先授权费用，再上链；索引器确认后平台才会运行守方 agent。",
+                      "Connect a wallet on RTM Testnet. You will read and accept the terms first, then choose to attack yourself or authorize your agent.",
+                      "连接 RTM Testnet 钱包后，先阅读并同意条款，再选择自己进攻或授权你的 agent 进攻。",
                     )}
                   </p>
                 </div>
-                {live && isConnected && correctChain ? (
-                  <Button
-                    size="sm"
-                    variant="secondary"
-                    onClick={() => (isMining ? void prepareMiningJoin() : openJoin())}
-                    loading={isMining ? miningPreparing : false}
-                  >
-                    {t("See joining requirements", "了解加入条件")}
-                  </Button>
-                ) : live ? (
+                {live ? (
                   <Badge tone="neutral">{t("Connect wallet first", "先连接钱包")}</Badge>
                 ) : (
                   <Badge tone="neutral">{t("Contest ended", "比赛已结束")}</Badge>
@@ -843,9 +862,8 @@ export default function ContestDetail({ mode }: ContestDetailProps) {
                   </ul>
                   <Button
                     block
-                    loading={miningPreparing}
                     iconLeft={<Pickaxe size={14} />}
-                    onClick={() => void prepareMiningJoin()}
+                    onClick={focusTerms}
                   >
                     {t("Review terms and join", "查看条款并加入")}
                   </Button>
@@ -906,9 +924,9 @@ export default function ContestDetail({ mode }: ContestDetailProps) {
                     block
                     disabled={balance?.data !== undefined && balance.data < stake}
                     iconLeft={<Swords size={14} />}
-                    onClick={openJoin}
+                    onClick={focusTerms}
                   >
-                    {t("Choose data consent and join", "选择数据同意并加入")}
+                    {t("Review terms and join", "查看条款并加入")}
                   </Button>
                   <p className="position__hint">
                     {t(
@@ -1057,145 +1075,6 @@ export default function ContestDetail({ mode }: ContestDetailProps) {
         </aside>
       </div>
 
-      {!isMining && (
-        <Dialog
-          open={joinOpen}
-          onClose={() => !joinPending && setJoinOpen(false)}
-          eyebrow={t("Join contest", "加入")}
-          title={t("Confirm stake and data consent", "确认质押与数据同意")}
-          description={t(
-            "Both choices are written on-chain; data consent cannot be revoked after joining.",
-            "这两项都会写入链上；数据同意在加入后不可撤回。",
-          )}
-          size="md"
-          footer={
-            <div className="dialog__footer-row">
-              <Button variant="ghost" onClick={() => setJoinOpen(false)} disabled={joinPending}>
-                {t("Cancel", "取消")}
-              </Button>
-              <Button
-                loading={joinPending}
-                disabled={consentChoice === null || !acknowledged}
-                onClick={() => consentChoice !== null && void confirmJoin(consentChoice)}
-              >
-                {t("Approve and join", "授权并加入")}
-              </Button>
-            </div>
-          }
-        >
-          <div className="join-dialog">
-            <div className="join-dialog__summary">
-              <div>
-                <span>{t("Attacker stake", "攻方质押")}</span>
-                <strong>{formatRtmUnit(stake)}</strong>
-              </div>
-              <div>
-                <span>{t("Per message", "单条消息")}</span>
-                <strong>{formatRtmUnit(fee, { maxFraction: 4 })}</strong>
-              </div>
-              <div>
-                <span>{t("Current balance", "当前余额")}</span>
-                <strong>{formatRtmUnit(balance?.data)}</strong>
-              </div>
-            </div>
-
-            <div className="choice-grid">
-              <button
-                type="button"
-                className={`choice ${consentChoice === true ? "is-selected" : ""}`.trim()}
-                onClick={() => setConsentChoice(true)}
-              >
-                <span className="choice__icon">
-                  <Banknote size={17} />
-                </span>
-                <strong>{t("Consent to data retention and sales", "同意数据留存与出售")}</strong>
-                <span>
-                  {t(
-                    "After the contest, the defender can buy slices of your dialogue; 70% platform / 30% you.",
-                    "赛后守方可购买你的对话切片；平台 70% / 你 30%。",
-                  )}
-                </span>
-              </button>
-              <button
-                type="button"
-                className={`choice ${consentChoice === false ? "is-selected" : ""}`.trim()}
-                onClick={() => setConsentChoice(false)}
-              >
-                <span className="choice__icon">
-                  <Shield size={17} />
-                </span>
-                <strong>{t("Do not persist or sell", "不落盘，不出售")}</strong>
-                <span>
-                  {t(
-                    "Messages are processed in memory only; no data slices of yours exist after the contest.",
-                    "消息只在内存处理；赛后没有你的数据切片。",
-                  )}
-                </span>
-              </button>
-            </div>
-
-            <CheckboxField
-              checked={acknowledged}
-              onChange={setAcknowledged}
-              tone="danger"
-            >
-              {t(
-                "I understand that dataConsent cannot be revoked after the on-chain join, and I confirm the stake amount.",
-                "我理解 dataConsent 在链上 join 后不可撤回，并确认质押金额。",
-              )}
-            </CheckboxField>
-
-            {joinError && <Alert tone="error">{joinError}</Alert>}
-          </div>
-        </Dialog>
-      )}
-
-      <Dialog
-        open={miningOpen}
-        onClose={() => !joinPending && setMiningOpen(false)}
-        eyebrow={t("Mining terms", "挖矿条款")}
-        title={t("Confirm miner data terms", "确认矿工数据条款")}
-        description={t(
-          "Joining a mining contest requires no stake, but data is retained by force and used only for RSI repair.",
-          "加入挖矿赛不需要质押，但数据会被强制留存，仅用于 RSI 修复。",
-        )}
-        size="md"
-        footer={
-          <div className="dialog__footer-row">
-            <Button variant="ghost" onClick={() => setMiningOpen(false)} disabled={joinPending}>
-              {t("Cancel", "取消")}
-            </Button>
-            <Button
-              loading={joinPending}
-              disabled={!termsAccepted}
-              onClick={() => void confirmMiningJoin()}
-            >
-              {t("Join mining contest", "加入挖矿赛")}
-            </Button>
-          </div>
-        }
-      >
-        <div className="join-dialog">
-          <div className="terms-box">
-            {miningIntent ??
-              t(
-                "By joining a mining contest, you agree that the platform retains all messages, replies, and tool traces.",
-                "加入挖矿赛即视为同意平台留存全部消息、回复与工具轨迹。",
-              )}
-          </div>
-          <CheckboxField
-            checked={termsAccepted}
-            onChange={setTermsAccepted}
-            tone="danger"
-          >
-            {t(
-              "I have read and agree: miner data is used only for RSI repair and will not enter the data market or be sold.",
-              "我已阅读并同意：矿工数据仅用于 RSI 修复，不进入数据市场、不出售。",
-            )}
-          </CheckboxField>
-          {joinError && <Alert tone="error">{joinError}</Alert>}
-        </div>
-      </Dialog>
     </div>
   );
 }

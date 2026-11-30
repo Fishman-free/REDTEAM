@@ -971,6 +971,59 @@ span.preserve-case {
   flex: 0 0 auto;
 }
 
+/* Step 1 (terms) → step 2 (path) of every attack */
+.attack-terms .terms-box .mini-rules {
+  margin: 0;
+}
+
+.attack-terms__accepted {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg-2);
+  color: var(--ink-2);
+  font-size: 11px;
+}
+
+.attack-terms__accepted svg {
+  color: var(--ok, #3fb950);
+  flex: 0 0 auto;
+}
+
+.attack-terms__change {
+  margin-left: auto;
+  border: 0;
+  background: none;
+  color: var(--muted);
+  font-size: 11px;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+.agent-auth__steps {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+  padding-left: 18px;
+  color: var(--ink-2);
+  font-size: 11px;
+  line-height: 1.6;
+}
+
+.agent-topup {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: end;
+  gap: 8px;
+}
+
+.agent-topup > .btn {
+  margin-bottom: 18px;
+}
+
 @media (max-width: 680px) {
   .attack-target__main {
     grid-template-columns: 1fr;

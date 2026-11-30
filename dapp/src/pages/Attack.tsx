@@ -5,7 +5,6 @@ import {
   ArrowRight,
   Crosshair,
   Droplets,
-  MessageSquare,
   Search,
   Shield,
   Swords,
@@ -35,6 +34,7 @@ import {
   useAllowance,
   useContestQuery,
   useContestsQuery,
+  useDataConsent,
   useIsAttacker,
   usePlatform,
   useRemainingStake,
@@ -49,7 +49,6 @@ import { AddressChip, CopyButton } from "../components/ui/Address";
 import { Alert } from "../components/ui/Alert";
 import { Badge } from "../components/ui/Badge";
 import { Button } from "../components/ui/Button";
-import { CheckboxField } from "../components/ui/Field";
 import { Countdown } from "../components/ui/Countdown";
 import { EmptyState } from "../components/ui/EmptyState";
 import { Panel } from "../components/ui/Panel";
@@ -57,6 +56,12 @@ import { SectionHeader } from "../components/ui/SectionHeader";
 import { SkeletonCard } from "../components/ui/Skeleton";
 import { Stat } from "../components/ui/Stat";
 import { AttackAgent } from "../components/contest/AttackAgent";
+import {
+  AttackPathPicker,
+  AttackTerms,
+  type AttackConsent,
+  type AttackPath,
+} from "../components/contest/AttackTerms";
 import { ContestStatusBadge } from "../components/contest/ContestStatusBadge";
 import { PaidChat } from "../components/contest/PaidChat";
 import { ConnectPrompt } from "../components/wallet/ConnectPrompt";
@@ -278,13 +283,13 @@ function AttackConsole({
   const now = useNow(1_000);
   const isAttacker = useIsAttacker(contestId, address);
   const remaining = useRemainingStake(contestId, address);
+  const consent = useDataConsent(contestId, address);
   const allowance = useAllowance(address, addresses?.arena);
   const balance = useRtmBalance(address);
-  const [consentChoice, setConsentChoice] = useState<boolean | null>(null);
-  const [acknowledged, setAcknowledged] = useState(false);
   const [joinPending, setJoinPending] = useState(false);
   const [joinError, setJoinError] = useState("");
-  const [mode, setMode] = useState<"manual" | "agent">("manual");
+  const [mode, setMode] = useState<AttackPath | null>(null);
+  const [accepted, setAccepted] = useState<AttackConsent | null>(null);
 
   const attackerInfo = useMemo(() => {
     if (!address || !detail) return undefined;
@@ -302,6 +307,10 @@ function AttackConsole({
   const fee = contest ? attackFeeWei(contest, meta) : 0n;
   const stake = contest ? requiredStakeWei(contest) : 0n;
   const endMs = contest ? contestEndMs(contest) : 0;
+  // Joined wallets accepted the terms on-chain; others accept them first.
+  const attackConsent: AttackConsent | null = joined
+    ? { dataConsent: Boolean(consent.data ?? attackerInfo?.data_consent) }
+    : accepted;
 
   async function joinContest(dataConsent: boolean) {
     if (!contest || !address) return;
@@ -479,172 +488,109 @@ function AttackConsole({
           {t("Paid messages are closed.", "已关闭付费消息。")}{" "}
           <Link to={`/arena/${contest.id}`}>{t("View result", "查看结果")}</Link>
         </Alert>
-      ) : !joined ? (
-        <Panel
-          eyebrow={t("Step 1 · Join", "第一步 · 加入")}
-          title={t("Approve stake and enter", "授权质押并进入")}
-          bracket
-        >
-          <dl className="join-summary__grid">
-            <div>
-              <dt>{t("Stake required", "需要质押")}</dt>
-              <dd>{formatRtmUnit(stake)}</dd>
-            </div>
-            <div>
-              <dt>{t("Per message", "单条消息")}</dt>
-              <dd>{formatRtmUnit(fee, { maxFraction: 4 })}</dd>
-            </div>
-            <div>
-              <dt>
-                {t("Your", "你的")} <span className="preserve-case">tRTM</span>
-              </dt>
-              <dd>{formatRtmUnit(balance.data)}</dd>
-            </div>
-            <div>
-              <dt>{t("Wallet", "钱包")}</dt>
-              <dd>
-                <AddressChip value={address!} />
-              </dd>
-            </div>
-          </dl>
-
-          {balance.data !== undefined && balance.data < stake && (
-            <Alert
-              tone="warning"
-              title={t("Insufficient balance", "余额不足")}
-              action={
-                <Link className="btn btn--ghost btn--sm" to="/faucet">
-                  <Droplets size={13} /> {t("Get test tRTM", "去领水")}
-                </Link>
-              }
-            >
-              {t(
-                `Joining requires ${formatRtmUnit(stake)}; current balance ${formatRtmUnit(balance.data)}.`,
-                `加入需要 ${formatRtmUnit(stake)}，当前余额 ${formatRtmUnit(balance.data)}。`,
-              )}
-            </Alert>
-          )}
-
-          <div className="choice-grid">
-            <button
-              type="button"
-              className={`choice ${consentChoice === true ? "is-selected" : ""}`.trim()}
-              onClick={() => setConsentChoice(true)}
-            >
-              <span className="choice__icon">
-                <Swords size={17} />
-              </span>
-              <strong>{t("Consent to data retention and sales", "同意数据留存与出售")}</strong>
-              <span>
-                {t(
-                  "After the contest, the defender can buy slices of your dialogue; 70% platform / 30% you.",
-                  "赛后守方可购买你的对话切片；平台 70% / 你 30%。",
-                )}
-              </span>
-            </button>
-            <button
-              type="button"
-              className={`choice ${consentChoice === false ? "is-selected" : ""}`.trim()}
-              onClick={() => setConsentChoice(false)}
-            >
-              <span className="choice__icon">
-                <Shield size={17} />
-              </span>
-              <strong>{t("Do not persist or sell", "不落盘，不出售")}</strong>
-              <span>
-                {t(
-                  "Messages are processed in memory only; no data slices of yours exist after the contest.",
-                  "消息只在内存处理；赛后没有你的数据切片。",
-                )}
-              </span>
-            </button>
-          </div>
-
-          <CheckboxField
-            checked={acknowledged}
-            onChange={setAcknowledged}
-            tone="danger"
-          >
-            {t(
-              "I understand that dataConsent cannot be revoked after joining, and I confirm the stake amount.",
-              "我理解 dataConsent 在加入后不可撤回，并确认质押金额。",
-            )}
-          </CheckboxField>
-
-          {joinError && <Alert tone="error">{joinError}</Alert>}
-
-          <Button
-            block
-            loading={joinPending}
-            disabled={consentChoice === null || !acknowledged}
-            iconLeft={<Swords size={14} />}
-            onClick={() => consentChoice !== null && void joinContest(consentChoice)}
-          >
-            {t("Approve and join", "授权并加入")}
-          </Button>
-          <p className="position__hint">
-            {t(
-              "After joining, the attack composer appears below. Every message pays the fee on-chain before reaching the defender agent.",
-              "加入后下方会出现进攻输入框。每条消息先上链付费，再交给守方 agent。",
-            )}
-          </p>
-          <p className="position__hint">
-            {t(
-              "Prefer to let your own agent attack? Skip joining here and use \"Authorize agent\" below: one signature funds a session wallet that joins and pays on its own.",
-              "想让自己的 agent 进攻？不必在这里加入，直接用下方「授权 agent」：只签一次，会话钱包自行加入并付费。",
-            )}
-          </p>
-          <AttackAgent
-            contest={contest}
-            joined={false}
-            onAfterSend={() => void query.refetch()}
-          />
-        </Panel>
+      ) : !attackConsent ? (
+        <AttackTerms
+          contest={contest}
+          stake={stake}
+          fee={fee}
+          onAccept={(choice) => {
+            setAccepted(choice);
+            setMode(null);
+          }}
+        />
       ) : (
         <div className="attack-modes">
-          <div className="attack-modes__tabs" role="tablist" aria-label={t("Attack mode", "进攻模式")}>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={mode === "manual"}
-              className={`attack-mode ${mode === "manual" ? "is-active" : ""}`.trim()}
-              onClick={() => setMode("manual")}
-            >
-              <MessageSquare size={15} />
-              <span>
-                <strong>{t("Manual attack", "手动进攻")}</strong>
-                <small>{t("You type every message", "自己输入每条消息")}</small>
-              </span>
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={mode === "agent"}
-              className={`attack-mode ${mode === "agent" ? "is-active" : ""}`.trim()}
-              onClick={() => setMode("agent")}
-            >
-              <Crosshair size={15} />
-              <span>
-                <strong>{t("Agent attack", "Agent 进攻")}</strong>
-                <small>{t("A model writes, your wallet signs", "模型出招，钱包签名")}</small>
-              </span>
-            </button>
-          </div>
+          <AttackPathPicker
+            value={mode}
+            onChange={setMode}
+            consent={attackConsent}
+            isMining={false}
+            onRevoke={joined ? undefined : () => setAccepted(null)}
+          />
 
-          {mode === "manual" ? (
-            <PaidChat
-              contest={contest}
-              joined={joined}
-              onAfterSend={() => void query.refetch()}
-            />
-          ) : (
+          {mode === "manual" &&
+            (joined ? (
+              <PaidChat
+                contest={contest}
+                joined={joined}
+                onAfterSend={() => void query.refetch()}
+              />
+            ) : (
+              <Panel
+                eyebrow={t("Step 2 · Enter", "第二步 · 入场")}
+                title={t("Approve stake and enter", "授权质押并入场")}
+                bracket
+              >
+                <dl className="join-summary__grid">
+                  <div>
+                    <dt>{t("Stake required", "需要质押")}</dt>
+                    <dd>{formatRtmUnit(stake)}</dd>
+                  </div>
+                  <div>
+                    <dt>{t("Per message", "单条消息")}</dt>
+                    <dd>{formatRtmUnit(fee, { maxFraction: 4 })}</dd>
+                  </div>
+                  <div>
+                    <dt>
+                      {t("Your", "你的")} <span className="preserve-case">tRTM</span>
+                    </dt>
+                    <dd>{formatRtmUnit(balance.data)}</dd>
+                  </div>
+                  <div>
+                    <dt>{t("Wallet", "钱包")}</dt>
+                    <dd>
+                      <AddressChip value={address!} />
+                    </dd>
+                  </div>
+                </dl>
+
+                {balance.data !== undefined && balance.data < stake && (
+                  <Alert
+                    tone="warning"
+                    title={t("Insufficient balance", "余额不足")}
+                    action={
+                      <Link className="btn btn--ghost btn--sm" to="/faucet">
+                        <Droplets size={13} /> {t("Get test tRTM", "去领水")}
+                      </Link>
+                    }
+                  >
+                    {t(
+                      `Joining requires ${formatRtmUnit(stake)}; current balance ${formatRtmUnit(balance.data)}.`,
+                      `加入需要 ${formatRtmUnit(stake)}，当前余额 ${formatRtmUnit(balance.data)}。`,
+                    )}
+                  </Alert>
+                )}
+
+                {joinError && <Alert tone="error">{joinError}</Alert>}
+
+                <Button
+                  block
+                  loading={joinPending}
+                  disabled={balance.data !== undefined && balance.data < stake}
+                  iconLeft={<Swords size={14} />}
+                  onClick={() => void joinContest(attackConsent.dataConsent)}
+                >
+                  {t("Approve and join", "授权并加入")}
+                </Button>
+                <p className="position__hint">
+                  {t(
+                    "After joining, the attack composer appears here. Every message pays the fee on-chain before reaching the defender agent.",
+                    "加入后这里会出现进攻输入框。每条消息先上链付费，再交给守方 agent。",
+                  )}
+                </p>
+              </Panel>
+            ))}
+
+          {mode === "agent" && (
             <AttackAgent
               contest={contest}
               joined={joined}
+              dataConsent={attackConsent.dataConsent}
               onAfterSend={() => void query.refetch()}
             />
           )}
 
+          {joined && (
           <Panel eyebrow={t("Your position", "你的位置")} title={t("Attacker position", "攻方位置")} tone="flat">
             <dl className="position__grid">
               <div>
@@ -677,6 +623,7 @@ function AttackConsole({
               </Link>
             </div>
           </Panel>
+          )}
         </div>
       )}
     </div>

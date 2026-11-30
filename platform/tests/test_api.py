@@ -1292,3 +1292,136 @@ def test_mining_resident_reports_disabled_without_a_keeper(api_bundle):
         "/mining/resident/version", headers=auth(), json={"version": "payassist-rsi-v1"}
     )
     assert blocked.status_code == 503
+
+
+# -- attacker agent delegations --------------------------------------------
+
+def _delegated_client(api_bundle):
+    import dataclasses
+
+    from redteam_platform.api import PlatformService
+    from redteam_platform.state_store import PlatformStateStore
+
+    store = PlatformStateStore(api_bundle.tmp_path / "state.sqlite3")
+    deps = dataclasses.replace(api_bundle.service.deps, state_store=store)
+    service = PlatformService(deps)
+    return TestClient(create_app(service, TOKEN)), store
+
+
+def _authorization(owner, *, agent=ATTACKER, contest=CONTEST, consent=True,
+                   budget="6", issued_at=1000, mining=False, signer=None):
+    from eth_account.messages import encode_defunct
+
+    from redteam_platform.api import delegation_statement
+
+    statement = delegation_statement(
+        contest_id=contest,
+        agent=agent,
+        owner=owner.address,
+        is_mining=mining,
+        data_consent=consent,
+        budget=budget,
+        issued_at=issued_at,
+    )
+    signed = (signer or owner).sign_message(encode_defunct(text=statement))
+    return {
+        "contest_id": contest,
+        "agent": agent,
+        "owner": owner.address,
+        "data_consent": consent,
+        "budget": budget,
+        "issued_at": issued_at,
+        "signature": "0x" + signed.signature.hex().removeprefix("0x"),
+    }, statement
+
+
+def test_agent_terms_return_the_exact_statement_to_sign(api_bundle):
+    client, _store = _delegated_client(api_bundle)
+    owner = Account.create()
+    response = client.get(
+        f"/contests/{CONTEST}/agent-terms",
+        headers=auth(),
+        params={
+            "data_consent": "true",
+            "agent": ATTACKER,
+            "owner": owner.address,
+            "budget": "6",
+            "issued_at": 1000,
+        },
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["is_mining"] is False
+    assert "70%" in body["terms"]
+    _payload, statement = _authorization(owner)
+    assert body["statement"] == statement
+
+
+def test_delegation_requires_the_owner_signature_and_is_stored(api_bundle):
+    client, store = _delegated_client(api_bundle)
+    owner = Account.create()
+    payload, statement = _authorization(owner)
+
+    created = client.post("/delegations", headers=auth(), json=payload)
+    assert created.status_code == 201, created.text
+    assert created.json()["created"] is True
+    row = store.load_delegation(CONTEST, ATTACKER)
+    assert row["owner"] == owner.address.lower()
+    assert row["statement"] == statement
+    assert row["data_consent"] is True
+    assert row["budget_wei"] == str(6 * ONE)
+
+    # Re-posting by the same owner is idempotent; another owner cannot rebind.
+    again = client.post("/delegations", headers=auth(), json=payload)
+    assert again.json()["created"] is False
+    thief = Account.create()
+    stolen, _ = _authorization(thief)
+    assert client.post("/delegations", headers=auth(), json=stolen).status_code == 409
+
+    # Contest detail credits the agent's owner.
+    detail = client.get(f"/contests/{CONTEST}", headers=auth()).json()
+    assert detail["attackers"][ATTACKER]["agent_of"] == owner.address.lower()
+
+
+def test_delegation_rejects_forged_expired_and_defender_authorizations(api_bundle):
+    client, _store = _delegated_client(api_bundle)
+    owner = Account.create()
+
+    forged, _ = _authorization(owner, signer=Account.create())
+    assert client.post("/delegations", headers=auth(), json=forged).status_code == 403
+
+    stale, _ = _authorization(owner, issued_at=1000 - 3600)
+    assert client.post("/delegations", headers=auth(), json=stale).status_code == 422
+
+    defender = Account.from_key(DEFENDER_KEY)
+    own, _ = _authorization(defender)
+    assert client.post("/delegations", headers=auth(), json=own).status_code == 403
+
+    mining_no_consent, _ = _authorization(
+        owner, contest=MINING_CID, consent=False, mining=True
+    )
+    assert (
+        client.post("/delegations", headers=auth(), json=mining_no_consent).status_code
+        == 422
+    )
+
+
+def test_delegated_agent_cannot_speak_against_its_signed_consent(api_bundle):
+    client, _store = _delegated_client(api_bundle)
+    register(client)
+    client.post(
+        "/contests", headers=auth(),
+        json={"stake": "50", "duration_h": 24, "stake_bps": 1000},
+    )
+    owner = Account.create()
+    # The owner signed "no data persistence", but the on-chain join (indexed
+    # by emit_normal) recorded dataConsent=true: the relay must refuse.
+    payload, _ = _authorization(owner, consent=False)
+    assert client.post("/delegations", headers=auth(), json=payload).status_code == 201
+    refused = client.post(
+        f"/contests/{CONTEST}/messages",
+        headers=auth(),
+        json={"tx_hash": TX_ATTACK, "content": "hello"},
+    )
+    assert refused.status_code == 409
+    assert "signed authorization" in refused.json()["detail"]

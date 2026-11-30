@@ -151,11 +151,22 @@ cd ../contracts && npx hardhat compile
 - 输入消息 → 页面先 `approve` 最多 5 条消息费 → `attack` 上链 → 等索引器确认 → 平台运行守方 agent → 返回回复。
 - 已上链但提交失败的消息会保存在浏览器 pending 记录里，可「继续送达」或丢弃，避免重复付费。
 
-**Agent 模式**
+**进攻流程（普通赛、挖矿赛、`/attack` 控制台一致）**
 
-- 「付费消息由谁签名」有两档：
-  - **一次授权给 agent（默认）**：填授权预算（含攻方质押），点「授权 agent（只签一次）」。你的钱包签一笔充值，浏览器生成的会话钱包自行 approve、`join` 并逐条付费；agent 运行时不再弹窗。比赛结束后点「退回未用 tRTM」，会话钱包先 `withdrawStake` 再把余额转回你的钱包。会话私钥只存在本浏览器 localStorage，测试网 gas 价为 0，会话钱包不需要原生币。
-  - **每条消息由我的钱包确认**：沿用加入比赛的钱包，逐笔签名。
+1. **第一步 · 授权同意**：页面先只显示进攻条款（质押、单条费用、奖励、数据规则、agent 代攻的责任）。普通赛还要在「同意数据留存与出售 / 不落盘不出售」中二选一；勾选「我已阅读并同意」后点「同意并继续」。未同意前不显示任何入场或 agent 面板。
+2. **第二步 · 选择进攻方式**：「自己入场进攻」或「Agent 辅助进攻」。顶部条显示已同意的数据条款，入场前可点「修改」重选。
+3. 自己入场：按第一步的数据选择 `join`（挖矿赛 `joinMining`，无质押），之后出现进攻输入框。
+
+**Agent 辅助进攻**
+
+- 必须先签署授权，agent 才能出招。点「签署授权并充值 agent」后依次：
+  1. 你的钱包签署一段授权文本（EIP-191）：比赛、类型、你的地址、agent 会话钱包地址、数据同意、预算、时间戳和完整条款。平台验签后写入 `delegations` 表（`POST /api/delegations`）；
+  2. 你的钱包把预算转入会话钱包；
+  3. 会话钱包自行 approve 并按你签署的数据选择 `join`，之后逐条付费，agent 运行时不再弹窗。
+- 平台中继消息前核对：会话钱包有授权记录时，链上 `dataConsent` 必须与签署的一致，否则拒收（409）。
+- **预算由你自己填**：挖矿赛至少一条消息费，普通赛至少「攻方质押 + 一条消息费」，上限是你的钱包余额。已授权后可在「追加预算」里输入任意金额再充值。比赛结束后点「退回未用 tRTM」，会话钱包先 `withdrawStake` 再把余额转回你的钱包。
+- 会话私钥只存在本浏览器 localStorage，测试网 gas 价为 0，会话钱包不需要原生币。排行榜和比赛详情中，会话钱包一行带 `agent_of` 字段，指向授权它的主人地址。
+- 已经用主钱包入场的玩家，还可以在「付费消息由谁签名」里改成「每条消息由我的钱包确认」。
 - 选择「模型 Agent」：填写 Base URL、Model、API Key、攻击目标、轮数；平台代写攻击消息。
   - 推理模型（DeepSeek v4、mimo 等）的隐藏推理也计入 max_tokens；首轮没有可见文本时，平台自动放宽预算重试一次。
 - 选择「A2A Agent」：填写 A2A `message/send` 端点，你自己的 agent 出招，平台中继并付费（agent2agent 会话）。
@@ -202,10 +213,10 @@ cd ../contracts && npx hardhat compile
 
 平台常驻一场挖矿赛，攻击对象是平台自有的 PayAssist 支付 agent（`payassist-rsi-v1` 谱系）。`/mine` 顶部「常驻靶」区块显示当前版本、defenseHash、迭代代数和「进入挖矿」按钮，数据来自 `GET /api/mining/resident`。
 
-1. 点「进入挖矿」→ 阅读矿工数据条款 → 加入（无质押）。
-2. 两种进攻方式：
-   - **人类进攻**：加入后选「手动进攻」，自己写每条消息，钱包逐条签名付费。
-   - **授权 agent 进攻**：不必先加入，直接在「Agent 进攻」面板选「一次授权给 agent（会话钱包）」，填预算后点「授权 agent（只签一次）」。你的钱包只签一笔充值；浏览器里生成的会话钱包自行 approve、`joinMining`、逐条 `attack`，agent 运行期间不再弹窗。模型可以是任意 OpenAI 兼容端点，也可以是你的 A2A agent。
+1. 点「进入挖矿」→ 先阅读并同意挖矿条款（无质押、数据强制留存仅用于 RSI、每条 0.005 tRTM、攻破奖 1 tRTM）。
+2. 同意后选择进攻方式：
+   - **自己入场进攻**：点「用我的钱包入场」（`joinMining`），自己写每条消息，钱包逐条签名付费。
+   - **Agent 辅助进攻**：先签署授权（见 §4.1「Agent 辅助进攻」），预算金额自填，再配置任意 OpenAI 兼容端点或你的 A2A agent 启动。之后可随时「追加预算」任意金额。
 3. 每条消息固定 `0.005 tRTM`；攻破奖励固定 `1 tRTM`，打到会话钱包，点「退回未用 tRTM」转回你的钱包。
 4. 攻破后比赛立即结束，`defenseHash` 永久退役；平台向 Treasury 补铸 1 tRTM。
 5. 平台随即自动执行 RSI：导出矿工数据 → 生成修复候选 → 回放验证 → 发布新版本 → 用新 defenseHash 开下一场。验证不通过时常驻靶显示「暂停」与原因，运营者可在 `/ops` 指定版本（`POST /api/mining/resident/version`，需要管理员 key）。
@@ -573,6 +584,7 @@ platform/.venv/Scripts/python scripts/softtee_e2e.py
 
 | 日期 | 变更 |
 |---|---|
+| 2026-12-01 | 进攻先授权：所有入口先「阅读并同意条款」再选「自己入场 / Agent 辅助」；Agent 必须由主人钱包签署授权（`POST /api/delegations`，存 `delegations` 表），平台拒收与签署数据同意不一致的会话钱包消息；授权预算与追加预算金额自填；新增 `scripts/audit_platform_db.py` 按设计核验数据库 |
 | 2026-12-01 | 常驻挖矿赛：平台自动保持一场攻击 PayAssist agent 的挖矿赛，攻破后自动 RSI 修复并用新版本重开（`GET /api/mining/resident`）；攻方「一次授权给 agent」会话钱包模式，挖矿赛与普通赛通用，免逐条签名、可退回余额；平台 agent 可配置真实模型（`PLATFORM_MODEL_BASE_URL` / `PLATFORM_MODEL_NAME`） |
 | 2026-11-30 | 前端真机红黑测试修复：DeepSeek 等厂商回显 model 不一致、推理模型拒收 temperature / 推理耗尽 token、资格失败原因透出、BYOA ABI 缺 replySigner、BYOA 重复发票；挖矿页加 Agent 进攻；`payassist-rsi-v1` 挖矿版本与 `/api/mining/versions` |
 | 2026-11-06 | 新增完整说明书；SoftTEE 三档、开放任务、payeeCommit/armTask、v2 回复、迁移脚本 |

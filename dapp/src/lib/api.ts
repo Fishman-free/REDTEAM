@@ -371,6 +371,30 @@ export interface MessageResponse {
   turn: number;
 }
 
+/** Terms an owner accepts before attacking; ``statement`` is what they sign. */
+export interface AgentTerms {
+  contest_id: string;
+  is_mining: boolean;
+  data_consent: boolean;
+  terms: string;
+  data_terms: string;
+  agent_terms: string;
+  header: string;
+  ttl: number;
+  statement?: string;
+}
+
+export interface Delegation {
+  contest_id: string;
+  agent: string;
+  owner: string;
+  is_mining: boolean;
+  data_consent: boolean;
+  budget_wei: string;
+  terms_sha256: string;
+  created?: boolean;
+}
+
 export interface MiningResidentRecord {
   contest_id: string;
   version: string;
@@ -725,6 +749,53 @@ export const api = {
 
   miningResident() {
     return request<MiningResident>("/mining/resident", {}, { timeoutMs: 15_000 });
+  },
+
+  agentTerms(
+    contestId: string,
+    params: {
+      data_consent: boolean;
+      agent?: string;
+      owner?: string;
+      budget?: string;
+      issued_at?: number;
+    },
+  ) {
+    const query = new URLSearchParams({ data_consent: String(params.data_consent) });
+    if (params.agent) query.set("agent", params.agent);
+    if (params.owner) query.set("owner", params.owner);
+    if (params.budget) query.set("budget", params.budget);
+    if (params.issued_at !== undefined) query.set("issued_at", String(params.issued_at));
+    return request<AgentTerms>(`/contests/${contestId}/agent-terms?${query.toString()}`, {}, {
+      timeoutMs: 15_000,
+    });
+  },
+
+  async delegation(contestId: string, agent: string): Promise<Delegation | null> {
+    try {
+      return await request<Delegation>(`/delegations/${contestId}/${agent}`, {}, {
+        timeoutMs: 15_000,
+      });
+    } catch (reason) {
+      if (reason instanceof ApiClientError && reason.status === 404) return null;
+      throw reason;
+    }
+  },
+
+  recordDelegation(payload: {
+    contest_id: string;
+    agent: string;
+    owner: string;
+    data_consent: boolean;
+    budget: string;
+    issued_at: number;
+    signature: string;
+  }) {
+    return request<Delegation>(
+      "/delegations",
+      { method: "POST", body: JSON.stringify(payload) },
+      { timeoutMs: 20_000 },
+    );
   },
 
   setMiningResidentVersion(version: string, adminKey?: string) {

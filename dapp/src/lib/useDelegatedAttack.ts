@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { formatEther, keccak256, toHex, type Address, type Hex } from "viem";
-import { useAccount, usePublicClient } from "wagmi";
+import { useAccount, usePublicClient, useSignMessage } from "wagmi";
 import { api, ApiClientError, type Contest, type MessageResponse } from "./api";
 import { attackFeeWei, isContestLive, requiredStakeWei } from "./contest";
 import { arenaAbi, rtmAbi } from "./contracts";
@@ -43,6 +43,7 @@ export function useDelegatedAttack(contest: Contest) {
   const { address } = useAccount();
   const publicClient = usePublicClient({ chainId: CHAIN_ID });
   const { writeContractAsync } = useArenaWriteContract();
+  const { signMessageAsync } = useSignMessage();
   const { meta, addresses } = usePlatform();
   const { trackTransaction } = useActivity();
   const { t } = useI18n();
@@ -61,8 +62,9 @@ export function useDelegatedAttack(contest: Contest) {
     setWallet(loadSessionWallet(address));
   }, [address]);
 
-  const refresh = useCallback(async (): Promise<DelegationState | null> => {
-    if (!wallet || !publicClient || !addresses) {
+  const refresh = useCallback(async (override?: SessionWallet): Promise<DelegationState | null> => {
+    const sessionWallet = override ?? wallet;
+    if (!sessionWallet || !publicClient || !addresses) {
       setState(null);
       return null;
     }
@@ -72,19 +74,19 @@ export function useDelegatedAttack(contest: Contest) {
         address: target.rtm,
         abi: rtmAbi,
         functionName: "balanceOf",
-        args: [wallet.address],
+        args: [sessionWallet.address],
       }) as Promise<bigint>,
       publicClient.readContract({
         address: target.rtm,
         abi: rtmAbi,
         functionName: "allowance",
-        args: [wallet.address, target.arena],
+        args: [sessionWallet.address, target.arena],
       }) as Promise<bigint>,
       publicClient.readContract({
         address: target.arena,
         abi: arenaAbi,
         functionName: "isRegisteredAttacker",
-        args: [contest.id as Hex, wallet.address],
+        args: [contest.id as Hex, sessionWallet.address],
       }) as Promise<boolean>,
     ]);
     const next = { balance, allowance, joined };
@@ -105,8 +107,15 @@ export function useDelegatedAttack(contest: Contest) {
   }, [fee, state]);
 
   /**
-   * One wallet signature: fund the session wallet, then let it approve the
-   * arena and join the contest on its own.
+   * Authorize the agent after the owner has read and accepted the terms:
+   *
+   * 1. the owner wallet signs the authorization statement (terms, consent,
+   *    budget, agent address) and the platform records it;
+   * 2. the owner wallet funds the session wallet with ``budget``;
+   * 3. the session wallet approves the arena and joins with the same consent.
+   *
+   * The platform refuses messages from a session wallet whose on-chain
+   * consent differs from what the owner signed.
    */
   async function authorize(budget: bigint, dataConsent: boolean): Promise<void> {
     setError("");
@@ -116,7 +125,16 @@ export function useDelegatedAttack(contest: Contest) {
     }
     if (!live) throw new Error(t("The contest is not live.", "比赛不在进行中。"));
     const target = requireAddresses(addresses);
-    const minimum = stake + fee;
+    const session = createSessionWallet(address as Address);
+    const alreadyJoined = (await publicClient.readContract({
+      address: target.arena,
+      abi: arenaAbi,
+      functionName: "isRegisteredAttacker",
+      args: [contest.id as Hex, session.address],
+    })) as boolean;
+    // An agent that is already in the contest only needs the signed
+    // authorization; a new one must be able to join and send one message.
+    const minimum = alreadyJoined ? 0n : stake + fee;
     if (budget < minimum) {
       throw new Error(
         t(
@@ -127,9 +145,34 @@ export function useDelegatedAttack(contest: Contest) {
     }
     setBusy(true);
     try {
-      const session = createSessionWallet(address as Address);
       setWallet(session);
-      const current = await refresh();
+      const consent = contest.is_mining ? true : dataConsent;
+
+      setStep("sign");
+      const issuedAt = Math.floor(Date.now() / 1000);
+      const budgetText = formatEther(budget);
+      const terms = await api.agentTerms(contest.id, {
+        data_consent: consent,
+        agent: session.address,
+        owner: address,
+        budget: budgetText,
+        issued_at: issuedAt,
+      });
+      if (!terms.statement) {
+        throw new Error(t("The platform did not return the authorization text.", "平台未返回授权文本。"));
+      }
+      const signature = await signMessageAsync({ message: terms.statement });
+      await api.recordDelegation({
+        contest_id: contest.id,
+        agent: session.address,
+        owner: address,
+        data_consent: consent,
+        budget: budgetText,
+        issued_at: issuedAt,
+        signature,
+      });
+
+      const current = await refresh(session);
       const have = current?.balance ?? 0n;
       if (have < budget) {
         setStep("fund");
@@ -146,14 +189,15 @@ export function useDelegatedAttack(contest: Contest) {
         );
       }
       setStep("approve");
-      await sessionApprove(session, publicClient, target.rtm, target.arena, budget);
-      const joined = await publicClient.readContract({
-        address: target.arena,
-        abi: arenaAbi,
-        functionName: "isRegisteredAttacker",
-        args: [contest.id as Hex, session.address],
-      });
-      if (!joined) {
+      const funded = await refresh(session);
+      await sessionApprove(
+        session,
+        publicClient,
+        target.rtm,
+        target.arena,
+        funded?.balance ?? budget,
+      );
+      if (!alreadyJoined) {
         setStep("join");
         await sessionJoin(
           session,
@@ -162,10 +206,53 @@ export function useDelegatedAttack(contest: Contest) {
           contest.id as Hex,
           contest.is_mining,
           stake,
-          contest.is_mining ? true : dataConsent,
+          consent,
         );
       }
       await waitForIndexedJoin(session.address);
+      await refresh(session);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : String(reason));
+      throw reason;
+    } finally {
+      setStep("");
+      setBusy(false);
+    }
+  }
+
+  /** Add any amount the owner chooses; the allowance follows the balance. */
+  async function topUp(amount: bigint): Promise<void> {
+    setError("");
+    if (!wallet || !publicClient || !addresses) {
+      throw new Error(t("Authorize the agent first.", "请先授权 agent。"));
+    }
+    if (amount <= 0n) {
+      throw new Error(t("Enter an amount greater than zero.", "请输入大于 0 的金额。"));
+    }
+    const target = requireAddresses(addresses);
+    setBusy(true);
+    try {
+      setStep("fund");
+      const hash = await writeContractAsync({
+        address: target.rtm,
+        abi: rtmAbi,
+        functionName: "transfer",
+        args: [wallet.address, amount],
+      });
+      await trackTransaction(
+        hash,
+        t("Top up the agent session wallet", "追加 agent 会话钱包预算"),
+        "transfer",
+      );
+      const current = await refresh();
+      setStep("approve");
+      await sessionApprove(
+        wallet,
+        publicClient,
+        target.rtm,
+        target.arena,
+        current?.balance ?? amount,
+      );
       await refresh();
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : String(reason));
@@ -292,6 +379,7 @@ export function useDelegatedAttack(contest: Contest) {
     error,
     setError,
     authorize,
+    topUp,
     send,
     reclaim,
     refresh,
