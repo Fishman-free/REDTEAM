@@ -2197,6 +2197,20 @@ a.addr__value:hover {
   text-align: center;
 }
 
+.connect-section {
+  margin: 4px 0 0;
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.connect-option__icon img {
+  display: block;
+  border-radius: 5px;
+}
+
 .connect-links {
   display: flex;
   justify-content: center;

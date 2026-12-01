@@ -1,6 +1,6 @@
 import { createConfig, http } from "wagmi";
 import { getAccount } from "wagmi/actions";
-import { injected } from "wagmi/connectors";
+import { injected, walletConnect } from "wagmi/connectors";
 import type { PublicClient } from "viem";
 import { getLang } from "./i18n";
 import {
@@ -35,9 +35,72 @@ export const besuTestnet = {
   testnet: true,
 } as const;
 
+export const BROWSER_WALLET_ID = "browserWallet";
+
+/** WalletConnect needs a (free) Reown project id; without it the option is hidden. */
+export const WALLETCONNECT_PROJECT_ID =
+  (import.meta.env.VITE_WALLETCONNECT_PROJECT_ID || "").trim();
+
+type FlaggedProvider = Record<string, unknown>;
+
+const LEGACY_FLAGS: Array<[string[], string]> = [
+  [["isOkxWallet", "isOKExWallet"], "OKX Wallet"],
+  [["isBinance", "isBinanceWallet"], "Binance Wallet"],
+  [["isRabby"], "Rabby Wallet"],
+  [["isBitKeep", "isBitgetWallet"], "Bitget Wallet"],
+  [["isTokenPocket"], "TokenPocket"],
+  [["isImToken"], "imToken"],
+  [["isTrust", "isTrustWallet"], "Trust Wallet"],
+  [["isCoinbaseWallet"], "Coinbase Wallet"],
+  [["isPhantom"], "Phantom"],
+  [["isMetaMask"], "MetaMask"],
+];
+
+/** Name of a wallet that only exposes the legacy `window.ethereum` global. */
+export function legacyWalletName(provider: unknown): string | null {
+  if (!provider || typeof provider !== "object") return null;
+  const flags = provider as FlaggedProvider;
+  for (const [keys, name] of LEGACY_FLAGS) {
+    if (keys.some((key) => Boolean(flags[key]))) return name;
+  }
+  return getLang() === "en" ? "Browser wallet" : "浏览器钱包";
+}
+
+function legacyProvider(): unknown {
+  return isBrowser ? (window as unknown as { ethereum?: unknown }).ethereum : undefined;
+}
+
 export const wagmiConfig = createConfig({
   chains: [besuTestnet],
-  connectors: [injected({ shimDisconnect: true })],
+  // Installed extensions (Rabby, OKX, Binance, MetaMask, Coinbase, Bitget…)
+  // announce themselves through EIP-6963 and are added automatically. The
+  // connector below only covers wallets that still expose `window.ethereum`
+  // alone, mostly mobile in-app browsers; the dialog hides it otherwise.
+  connectors: [
+    injected({
+      shimDisconnect: true,
+      target: () => ({
+        id: BROWSER_WALLET_ID,
+        name: legacyWalletName(legacyProvider()) ?? "Browser wallet",
+        provider: (window) =>
+          (window as unknown as { ethereum?: never } | undefined)?.ethereum,
+      }),
+    }),
+    ...(WALLETCONNECT_PROJECT_ID
+      ? [
+          walletConnect({
+            projectId: WALLETCONNECT_PROJECT_ID,
+            showQrModal: true,
+            metadata: {
+              name: "RTM Arena",
+              description: "AI payment agent red-team arena",
+              url: isBrowser ? window.location.origin : "https://arena.agenttrust.site",
+              icons: [],
+            },
+          }),
+        ]
+      : []),
+  ],
   transports: {
     // The public testnet RPC occasionally stalls. One retry with a wider
     // timeout keeps transient stalls from aborting reads and receipt waits.
