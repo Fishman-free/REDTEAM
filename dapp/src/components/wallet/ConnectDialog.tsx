@@ -34,9 +34,11 @@ function hasLegacyProvider(): boolean {
 }
 
 function rdnsOf(connector: Connector): string[] {
+  // EIP-6963 connectors use the wallet's rdns as their id (wagmi's
+  // providerDetailToConnector); some versions also expose `rdns`.
   const value = (connector as Connector & { rdns?: string | readonly string[] }).rdns;
-  if (!value) return [];
-  return typeof value === "string" ? [value] : [...value];
+  const list = !value ? [] : typeof value === "string" ? [value] : [...value];
+  return [...list, connector.id];
 }
 
 export function ConnectDialog({
