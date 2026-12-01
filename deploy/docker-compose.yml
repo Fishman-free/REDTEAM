@@ -149,9 +149,11 @@ services:
       args:
         VITE_API_URL: /api
         VITE_RPC_URL: /rpc
-        # Optional: free Reown/WalletConnect project id enables "scan with a
-        # mobile wallet". Browser extensions work without it.
-        VITE_WALLETCONNECT_PROJECT_ID: ${WALLETCONNECT_PROJECT_ID:-}
+        # Reown/WalletConnect project id for "scan with a mobile wallet".
+        # It is a public identifier (it ships inside the browser bundle);
+        # override with WALLETCONNECT_PROJECT_ID in .env.stack, or set it
+        # empty to hide the option. Browser extensions work without it.
+        VITE_WALLETCONNECT_PROJECT_ID: ${WALLETCONNECT_PROJECT_ID-6a62b3b7a4fdf22bc08c41b7afe14f3a}
     depends_on:
       api:
         condition: service_started

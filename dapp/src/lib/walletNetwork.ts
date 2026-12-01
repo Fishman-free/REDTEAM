@@ -57,6 +57,21 @@ export function errorMessage(error: unknown): string {
 }
 
 /**
+ * EIP-1193 says `eth_chainId` returns a hex string, but the WalletConnect
+ * provider returns a plain number (48850) and some wallets a decimal string.
+ * Parsing every shape as hex turned 48850 into 297040 and raised a false
+ * "wrong network" alarm right after a mobile wallet connected.
+ */
+export function parseChainId(raw: unknown): number {
+  if (typeof raw === "number") return raw;
+  if (typeof raw === "bigint") return Number(raw);
+  const text = String(raw ?? "").trim();
+  if (/^0x[0-9a-f]+$/i.test(text)) return Number.parseInt(text, 16);
+  if (/^[0-9]+$/.test(text)) return Number.parseInt(text, 10);
+  return Number.NaN;
+}
+
+/**
  * Classify the wallet's network.
  *
  * - A wallet that cannot even report `eth_chainId` is a wallet-RPC failure,

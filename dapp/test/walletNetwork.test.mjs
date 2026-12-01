@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import {
   ARENA_CHAIN_ID,
   diagnoseWalletNetwork,
+  parseChainId,
 } from "../src/lib/walletNetwork.ts";
 
 const hash = (value) => "0x" + BigInt(value).toString(16).padStart(64, "0");
@@ -113,4 +114,15 @@ test("hash comparison is case insensitive", async () => {
     }),
   );
   assert.equal(result.kind, "ok");
+});
+
+test("parseChainId accepts hex, number and decimal-string chain ids", () => {
+  // Injected wallets follow EIP-1193 (hex); the WalletConnect provider
+  // returns a number. Both must read as the arena chain, not 297040.
+  assert.equal(parseChainId("0xbed2"), ARENA_CHAIN_ID);
+  assert.equal(parseChainId(48850), ARENA_CHAIN_ID);
+  assert.equal(parseChainId("48850"), ARENA_CHAIN_ID);
+  assert.equal(parseChainId(48850n), ARENA_CHAIN_ID);
+  assert.ok(Number.isNaN(parseChainId("bed2")));
+  assert.ok(Number.isNaN(parseChainId(undefined)));
 });

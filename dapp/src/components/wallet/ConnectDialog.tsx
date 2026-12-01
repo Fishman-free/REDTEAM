@@ -7,6 +7,7 @@ import { Dialog } from "../ui/Dialog";
 import { Button } from "../ui/Button";
 import { Alert } from "../ui/Alert";
 import { errorText } from "../../lib/format";
+import { useToast } from "../../context/ToastContext";
 
 /**
  * Mainstream wallets. Installed extensions announce themselves through
@@ -47,6 +48,7 @@ export function ConnectDialog({
 }) {
   const { connectors, connectAsync, isPending } = useConnect();
   const { t } = useI18n();
+  const { toast } = useToast();
   const [error, setError] = useState("");
   const [pendingId, setPendingId] = useState<string | null>(null);
   const [legacy, setLegacy] = useState(hasLegacyProvider);
@@ -80,11 +82,25 @@ export function ConnectDialog({
   async function connect(connector: Connector) {
     setError("");
     setPendingId(connector.uid);
+    const isWalletConnect = connector.type === "walletConnect";
+    // The WalletConnect QR modal is its own overlay; close ours first so the
+    // two dialogs do not fight over focus and stacking.
+    if (isWalletConnect) onClose();
     try {
       await connectAsync({ connector });
       onClose();
     } catch (reason) {
       const message = errorText(reason);
+      if (isWalletConnect) {
+        if (!/reset|rejected|closed|cancel/i.test(message)) {
+          toast({
+            title: t("Mobile wallet connection failed", "手机钱包连接失败"),
+            description: message,
+            tone: "error",
+          });
+        }
+        return;
+      }
       setError(
         /provider not found/i.test(message)
           ? t(

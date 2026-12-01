@@ -6,6 +6,7 @@ import { getLang } from "./i18n";
 import {
   ARENA_CHAIN_ID,
   diagnoseWalletNetwork,
+  parseChainId,
   type Eip1193Provider,
   type WalletNetworkDiagnosis,
 } from "./walletNetwork";
@@ -16,8 +17,15 @@ export const CHAIN_ID = ARENA_CHAIN_ID;
 export const CHAIN_ID_HEX = "0xbed2";
 
 export const RPC_URL =
-  import.meta.env.VITE_RPC_URL ||
-  (import.meta.env.DEV ? "http://127.0.0.1:8546" : `${isBrowser ? window.location.origin : ""}/rpc`);
+  import.meta.env.VITE_RPC_URL && /^https?:\/\//i.test(import.meta.env.VITE_RPC_URL)
+    ? import.meta.env.VITE_RPC_URL
+    : import.meta.env.VITE_RPC_URL
+      ? // Relative ("/rpc") -> absolute, so a phone wallet paired over
+        // WalletConnect (which resolves the RPC itself) reaches this node.
+        `${isBrowser ? window.location.origin : ""}${import.meta.env.VITE_RPC_URL.startsWith("/") ? "" : "/"}${import.meta.env.VITE_RPC_URL}`
+      : import.meta.env.DEV
+        ? "http://127.0.0.1:8546"
+        : `${isBrowser ? window.location.origin : ""}/rpc`;
 
 export const EXPLORER_URL = (import.meta.env.VITE_EXPLORER_URL || "").replace(/\/+$/, "");
 
@@ -91,11 +99,18 @@ export const wagmiConfig = createConfig({
           walletConnect({
             projectId: WALLETCONNECT_PROJECT_ID,
             showQrModal: true,
+            // Isolate WalletConnect's IndexedDB keys from other dApps on the
+            // same origin during local testing.
+            customStoragePrefix: "rtm-arena",
+            qrModalOptions: {
+              themeMode: "dark",
+              themeVariables: { "--wcm-z-index": "2000" },
+            },
             metadata: {
               name: "RTM Arena",
               description: "AI payment agent red-team arena",
               url: isBrowser ? window.location.origin : "https://arena.agenttrust.site",
-              icons: [],
+              icons: isBrowser ? [`${window.location.origin}/favicon.svg`] : [],
             },
           }),
         ]
@@ -252,8 +267,8 @@ export async function diagnoseWallet(
   if (!provider) return { kind: "no-wallet" };
   return diagnoseWalletNetwork({
     walletChainId: async () => {
-      const raw = await probeProvider<string>(provider, "eth_chainId");
-      const chainId = Number.parseInt(String(raw), 16);
+      const raw = await probeProvider<unknown>(provider, "eth_chainId");
+      const chainId = parseChainId(raw);
       if (!Number.isFinite(chainId) || chainId <= 0) {
         throw new Error("The wallet returned an invalid chain id.");
       }
